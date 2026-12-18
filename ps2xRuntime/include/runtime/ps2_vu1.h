@@ -116,6 +116,20 @@ private:
         bool tBit = false;
         uint8_t upperVfShadowReg = 0;
         uint8_t suppressedLowerVf = 0;
+        // False when no flag read can observe this pair's MAC/status write (see computeFlagLiveness).
+        bool flagsLive = true;
+        // Precomputed from the usages for the per-cycle scheduler (finishDecodedPair).
+        uint8_t writtenVi = 0;          // lowest VI register the lower op writes, 0 if none
+        uint8_t vfReadCount = 0;        // flattened VF lanes (reg * 4 + lane) the pair reads
+        uint8_t vfReadFlat[16]{};
+        uint8_t vfReadRegCount = 0;     // distinct VF registers among them
+        uint8_t vfReadRegs[4]{};
+        uint16_t viReadMask = 0;
+        uint8_t accReadLanes = 0;
+        uint8_t lowerKind = 0;          // LowerKind: ops run inline by execLowerHot
+        uint8_t vfWriteCount = 0;       // flattened VF lanes written, with their ready latency
+        uint8_t vfWriteFlat[8]{};
+        uint8_t vfWriteLatency[8]{};
     };
 
     struct FlagPipelineEntry
@@ -141,43 +155,6 @@ private:
         bool valid = false;
     };
 
-    struct PendingStore
-    {
-        uint64_t readyCycle = 0;
-        uint32_t address = 0;
-        std::array<uint32_t, 4> words{};
-        uint8_t laneMask = 0;
-        bool valid = false;
-    };
-
-    struct PendingVfWrite
-    {
-        uint64_t readyCycle = 0;
-        uint64_t sequence = 0;
-        std::array<float, 4> value{};
-        uint8_t reg = 0;
-        uint8_t laneMask = 0;
-        bool valid = false;
-    };
-
-    struct PendingViWrite
-    {
-        uint64_t readyCycle = 0;
-        uint64_t sequence = 0;
-        int32_t value = 0;
-        uint8_t reg = 0;
-        bool valid = false;
-    };
-
-    struct PendingAccWrite
-    {
-        uint64_t readyCycle = 0;
-        uint64_t sequence = 0;
-        std::array<float, 4> value{};
-        uint8_t laneMask = 0;
-        bool valid = false;
-    };
-
     struct XgkickPipeline
     {
         static constexpr uint32_t kBufferSize = 0x10000u;
@@ -195,10 +172,6 @@ private:
     static constexpr uint32_t kFmacLatency = 4u;
     static constexpr uint32_t kAccForwardLatency = 1u;
     static constexpr uint32_t kMaxFlagEntries = 8u;
-    static constexpr uint32_t kMaxPendingStores = 8u;
-    static constexpr uint32_t kMaxPendingVfWrites = 16u;
-    static constexpr uint32_t kMaxPendingViWrites = 8u;
-    static constexpr uint32_t kMaxPendingAccWrites = 8u;
     static constexpr uint32_t kMaxDecodedPairs = 0x4000u / 8u;
 
     Unit m_unit;
@@ -218,17 +191,12 @@ private:
     std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
     ScalarPipelineEntry m_fdiv{};
     std::array<ScalarPipelineEntry, 2> m_efu{};
-    std::array<PendingStore, kMaxPendingStores> m_storePipeline{};
-    std::array<PendingVfWrite, kMaxPendingVfWrites> m_vfWritePipeline{};
-    std::array<PendingViWrite, kMaxPendingViWrites> m_viWritePipeline{};
-    std::array<PendingAccWrite, kMaxPendingAccWrites> m_accWritePipeline{};
     XgkickPipeline m_xgkick{};
     std::array<std::array<uint64_t, 4>, 32> m_vfReady{};
+    // Upper bound of m_vfReady over each register's lanes: lets the stall check skip the lanes.
+    std::array<uint64_t, 32> m_vfRegReady{};
     std::array<uint64_t, 16> m_viReady{};
     std::array<uint64_t, 4> m_accReady{};
-    std::array<std::array<uint64_t, 4>, 32> m_vfLatestWrite{};
-    std::array<uint64_t, 16> m_viLatestWrite{};
-    std::array<uint64_t, 4> m_accLatestWrite{};
 
     uint64_t m_cycle = 0;
     // Earliest readyCycle of any queued pipeline entry (a lower bound). commitReadyPipelines
@@ -237,11 +205,6 @@ private:
     // Occupied-slot bitmasks for the pipeline arrays, so commits visit only queued entries.
     uint32_t m_flagMask = 0;
     uint32_t m_efuMask = 0;
-    uint32_t m_storeMask = 0;
-    uint32_t m_vfWriteMask = 0;
-    uint32_t m_viWriteMask = 0;
-    uint32_t m_accWriteMask = 0;
-    uint64_t m_nextWriteSequence = 0;
     uint64_t m_efuResourceReady = 0;
     uint32_t m_workingClip = 0;
     uint32_t m_currentUpperInstruction = 0;
@@ -268,9 +231,20 @@ private:
     DecodedInstructionPair decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const;
     const DecodedInstructionPair &getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
+    void computeFlagLiveness(uint32_t pairCount);
 
     void execUpper(uint32_t instr);
+    bool execUpperFast(uint32_t instr);
     void execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr);
+    enum LowerKind : uint8_t
+    {
+        LowerGeneral = 0,
+        LowerNop,
+        LowerLqi,
+        LowerSqi
+    };
+    // NOP, LQI and SQI (over half of all pairs in practice) inline; the rest goes to execLower.
+    inline void execLowerHot(const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory);
 
     void applyDest(float *dst, const float *result, uint8_t dest);
     void applyDestAcc(const float *result, uint8_t dest);
@@ -287,18 +261,27 @@ private:
     void queueFcset(uint32_t clip);
     void queueQ(float value, uint32_t latency, uint32_t statusDi);
     void queueP(float value, uint32_t latency);
-    void queueStore(uint32_t address, const uint32_t words[4], uint8_t laneMask);
-    void queueVfWrite(uint8_t reg, uint8_t laneMask, const float value[4], uint32_t latency);
-    void queueViWrite(uint8_t reg, int32_t value, uint32_t latency);
-    void queueAccWrite(uint8_t laneMask, const float value[4], uint32_t latency);
+    void writeStore(uint32_t address, const uint32_t words[4], uint8_t laneMask);
     void startXgkick(uint32_t qwordAddress);
 
     void resetScheduler();
-    void commitReadyPipelines();
+    // Runs every emulated cycle: the gate stays inline, the scan does not.
+    void commitReadyPipelines()
+    {
+        if (m_cycle >= m_nextCommitCycle)
+            commitDuePipelines();
+    }
+    void commitDuePipelines();
+    static void finishDecodedPair(DecodedInstructionPair &decoded);
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
-    void progressXgkick();
+    void progressXgkick()
+    {
+        if (m_xgkick.active)
+            progressActiveXgkick();
+    }
+    void progressActiveXgkick();
     void finishXgkick();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
     void markPairWrites(const DecodedInstructionPair &decoded);
