@@ -1605,9 +1605,10 @@ void GSCpuBackend::WaitForQueue() const
 void GSCpuBackend::RunQueue()
 {
     ThreadNaming::SetCurrentThreadName("GSThread");
+    std::vector<Command> work;
     for (;;)
     {
-        std::deque<Command> work;
+        work.clear(); // keeps capacity; the next swap hands it to the producer
         {
             std::unique_lock<std::mutex> lock(m_queueMutex);
             GSStatTimer idleTimer(kTimeIdle);
@@ -3814,6 +3815,19 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
     uint32_t column = m_transferState.copiedPixels % rrw;
     uint32_t row = m_transferState.copiedPixels / rrw;
 
+    // Every pixel lands inside the transfer rectangle, so one check against the page cache's live page
+    // covers the whole upload (a per-pixel check was ~20% of the GS thread on texture-heavy screens).
+    // Snapshotting a little early is harmless: nothing else writes VRAM while we hold the lock.
+    {
+        uint32_t livePage = 0u;
+        const uint32_t dsay = m_transfer.trxpos.dsay;
+        if (m_texturePageCache.LivePage(livePage) &&
+            spanHasPage(pageSpan(dbp, dbw, dpsm, dsax, dsay, dsax + rrw - 1u, dsay + m_transfer.trxreg.rrh - 1u),
+                        livePage / GSMem::TexturePageCache::kPageSize))
+            m_texturePageCache.Snapshot(m_vram);
+    }
+    const WriteVramFunc writePixel = m_writeVramFuncs[dpsm & 0x3Fu];
+
     auto advancePixel = [&](uint32_t count)
     {
         const uint32_t totalPixels = m_transferState.totalPixels;
@@ -3864,7 +3878,7 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
             uint32_t value = 0u;
             std::memcpy(&value, bytes, bytesPerPixel);
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
+            writePixel(m_vram, dbp, dbw, m_transferState.x, m_transferState.y, value);
             advancePixel(1u);
         };
 
@@ -3900,7 +3914,7 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
         case GS_PSM_T8:
         case GS_PSM_T8H:
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
+            writePixel(m_vram, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
             advancePixel(1u);
             break;
         case GS_PSM_T4:
@@ -3909,17 +3923,17 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
             const uint8_t packed = data[offset++];
             const uint32_t firstPixel = m_transferState.copiedPixels;
-            WriteVramUnlocked(dpsm, dbp, dbw,
-                              dsax + column,
-                              m_transfer.trxpos.dsay + row,
-                              packed & 0x0Fu);
+            writePixel(m_vram, dbp, dbw,
+                       dsax + column,
+                       m_transfer.trxpos.dsay + row,
+                       packed & 0x0Fu);
             if (firstPixel + 1u < m_transferState.totalPixels)
             {
                 const bool wraps = column + 1u >= rrw;
-                WriteVramUnlocked(dpsm, dbp, dbw,
-                                  dsax + (wraps ? column + 1u - rrw : column + 1u),
-                                  m_transfer.trxpos.dsay + (wraps ? row + 1u : row),
-                                  (packed >> 4u) & 0x0Fu);
+                writePixel(m_vram, dbp, dbw,
+                           dsax + (wraps ? column + 1u - rrw : column + 1u),
+                           m_transfer.trxpos.dsay + (wraps ? row + 1u : row),
+                           (packed >> 4u) & 0x0Fu);
             }
             advancePixel(std::min<uint32_t>(2u, m_transferState.totalPixels - firstPixel));
             break;

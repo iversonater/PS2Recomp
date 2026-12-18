@@ -376,7 +376,9 @@ private:
     mutable std::mutex m_queueMutex;
     mutable std::condition_variable m_queueReady;
     mutable std::condition_variable m_queueProgress;
-    std::deque<Command> m_queue;
+    // A vector, not a deque: MSVC's deque allocates one block per Command (it is large), and the
+    // GS thread swaps its cleared vector back, so capacity is reused instead of freed.
+    std::vector<Command> m_queue;
     uint64_t m_queueSubmitted = 0;
     uint64_t m_queueCompleted = 0;
     bool m_queueStop = false;

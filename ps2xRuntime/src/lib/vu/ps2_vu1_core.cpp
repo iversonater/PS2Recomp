@@ -79,7 +79,11 @@ void VU1Interpreter::resetScheduler()
     m_nextCommitCycle = ~0ull;
     m_flagMask = m_efuMask = m_storeMask = 0;
     m_vfWriteMask = m_viWriteMask = m_accWriteMask = 0;
-    m_xgkick = {};
+    // Not m_xgkick = {}: that zeroes and copies its 64 KB packet buffer, which is never read past copiedBytes.
+    m_xgkick.sourceAddress = m_xgkick.totalBytes = m_xgkick.copiedBytes = 0u;
+    m_xgkick.currentTagEnd = m_xgkick.cycleCredit = 0u;
+    m_xgkick.issueCycle = 0u;
+    m_xgkick.active = m_xgkick.currentTagEop = false;
     m_vfReady = {};
     m_viReady = {};
     m_accReady = {};
@@ -1128,7 +1132,12 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
         return;
 
     const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
-    m_xgkick = {};
+    // Reset the fields only: assigning {} built and copied a zeroed 64 KB packet buffer on every kick.
+    // Bytes past copiedBytes are never read.
+    m_xgkick.totalBytes = 0u;
+    m_xgkick.copiedBytes = 0u;
+    m_xgkick.currentTagEnd = 0u;
+    m_xgkick.currentTagEop = false;
     m_xgkick.active = true;
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.

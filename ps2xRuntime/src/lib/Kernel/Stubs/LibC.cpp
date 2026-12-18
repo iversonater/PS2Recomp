@@ -953,10 +953,28 @@ namespace ps2_stubs
         ctx->f[0] = ::sqrtf(arg);
     }
 
+    // The EE has no double-precision FPU: libm's double functions are soft-float and
+    // take each double argument as raw bits in a 64-bit GPR ($a0, $a1), returning the
+    // result bits in $v0. Callers convert with __extendsfdf2/__truncdfsf2 around them.
+    // (The float variants such as sinf use $f12 -> $f0.)
+    static double softDoubleArg(R5900Context *ctx, int reg)
+    {
+        const uint64_t bits = GPR_U64(ctx, reg);
+        double value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+    static void setSoftDoubleReturn(R5900Context *ctx, double value)
+    {
+        uint64_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        setReturnU64(ctx, bits);
+    }
+
     void sin(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        float arg = ctx->f[12];
-        ctx->f[0] = ::sinf(arg);
+        setSoftDoubleReturn(ctx, std::sin(softDoubleArg(ctx, 4)));
     }
 
     void __kernel_sinf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -969,8 +987,7 @@ namespace ps2_stubs
 
     void cos(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        float arg = ctx->f[12];
-        ctx->f[0] = ::cosf(arg);
+        setSoftDoubleReturn(ctx, std::cos(softDoubleArg(ctx, 4)));
     }
 
     void __kernel_cosf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1043,20 +1060,17 @@ namespace ps2_stubs
 
     void ceil(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        float arg = ctx->f[12];
-        ctx->f[0] = ::ceilf(arg);
+        setSoftDoubleReturn(ctx, std::ceil(softDoubleArg(ctx, 4)));
     }
 
     void floor(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        float arg = ctx->f[12];
-        ctx->f[0] = ::floorf(arg);
+        setSoftDoubleReturn(ctx, std::floor(softDoubleArg(ctx, 4)));
     }
 
     void fabs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        float arg = ctx->f[12];
-        ctx->f[0] = ::fabsf(arg);
+        setSoftDoubleReturn(ctx, std::fabs(softDoubleArg(ctx, 4)));
     }
     void abs(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
