@@ -175,6 +175,13 @@ struct Spu2AudioOutput::Impl
 #if defined(PLATFORM_VITA)
         unavailable = true;
 #else
+        // PS2X_AUDIO_MUTE=1 keeps the mix off the host device (PS2X_AUDIO_CAPTURE still records it).
+        static const bool muted = [] { const char *v = std::getenv("PS2X_AUDIO_MUTE"); return v && *v && *v != '0'; }();
+        if (muted)
+        {
+            unavailable = true;
+            return;
+        }
         // The device is opened with the window; until then audio is dropped, like on a muted TV.
         if (!IsAudioDeviceReady())
             return;
