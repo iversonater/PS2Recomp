@@ -489,24 +489,18 @@ namespace ps2_syscalls
         const uint32_t stackSize = stackSizeSigned > 0
                                        ? static_cast<uint32_t>(stackSizeSigned)
                                        : 0u;
+        // Headroom below the top of RAM for the stack = -1 case, so stores slightly
+        // above the initial sp stay inside RAM.
+        static constexpr uint32_t kTopStackHeadroom = 0x100u;
         if (stack == 0xFFFFFFFFu)
         {
-            if (stackSizeSigned > 0)
-            {
-                const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
-                if (requestedSize < PS2_RAM_SIZE)
-                {
-                    sp = PS2_RAM_SIZE - requestedSize;
-                }
-                else
-                {
-                    sp = PS2_RAM_SIZE;
-                }
-            }
-            else
-            {
-                sp = PS2_RAM_SIZE;
-            }
+            // stack = -1 puts the stack region at the end of RAM:
+            // [RAM_END - stack_size, RAM_END). The stack grows down from the top of
+            // that region. Starting sp at its bottom (RAM_END - stack_size), as
+            // before, made the main stack grow into memory the game treats as heap
+            // (EndOfHeap returns RAM_END - stack_size). Heap clears then wiped
+            // live stack frames.
+            sp = PS2_RAM_SIZE - kTopStackHeadroom;
         }
         else if (stack != 0u)
         {
@@ -523,7 +517,7 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            initialStack = sp;
+            initialStack = (stackSize != 0u && stackSize < PS2_RAM_SIZE) ? PS2_RAM_SIZE - stackSize : sp;
         }
         else if (stack != 0u)
         {

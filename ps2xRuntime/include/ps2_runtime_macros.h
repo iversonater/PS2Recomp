@@ -326,6 +326,19 @@ inline float ps2_cvt_s_w(int32_t value)
     return value < 0 ? -truncated : truncated;
 }
 
+// EE CVT.W.S: the EE FPU only rounds toward zero, and a magnitude of 2^31 or
+// more (PS2 floats have no Inf/NaN, so exponent 0xFF is just a big number)
+// saturates to INT32_MAX / INT32_MIN by sign. Rounding to nearest here put
+// game objects on the wrong map tiles.
+inline int32_t ps2_cvt_w_s(float value)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if (((bits >> 23) & 0xFFu) >= 158u) // |value| >= 2^31
+        return (bits & 0x80000000u) ? INT32_MIN : INT32_MAX;
+    return static_cast<int32_t>(value); // C++ conversion truncates toward zero
+}
+
 enum class Ps2VecOp
 {
     Add,
@@ -591,8 +604,9 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
         ? runtime->Load64(rdram, ctx, _addr)                  \
         : FAST_READ64(_addr); }())
 
+// EE LQ/SQ/LQC2/SQC2 ignore the low 4 address bits (forced 16-byte alignment).
 #define READ128(addr) ([&]() -> __m128i {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
+    uint32_t _addr = (uint32_t)(addr) & ~0xFu;                \
     return PS2Runtime::isSpecialAddress(_addr)                \
         ? runtime->Load128(rdram, ctx, _addr)                 \
         : FAST_READ128(_addr); }())
@@ -652,7 +666,7 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 #define WRITE128(addr, val)                                                          \
     do                                                                               \
     {                                                                                \
-        uint32_t _addr = (addr);                                                     \
+        uint32_t _addr = (uint32_t)(addr) & ~0xFu;                                   \
         __m128i _value = (val);                                                      \
         if (PS2Runtime::isSpecialAddress(_addr))                                     \
             runtime->Store128(rdram, ctx, _addr, _value);                            \
@@ -936,7 +950,7 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_CVT_S_W(a) ps2_cvt_s_w((int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+#define FPU_CVT_W_S(a) ps2_cvt_w_s((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))

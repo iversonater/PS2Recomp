@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -261,7 +265,12 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        // Experimental: GS (INTC cause 0) handlers are only delivered when idle,
+        // on a dispatcher thread, not on top of a running guest thread.
+        const bool frontIsGsIrq = !m_pendingInvocations.empty() &&
+                                  m_pendingInvocations.front().kind == GuestInvocationKind::Interrupt &&
+                                  getRegU32(&m_pendingInvocations.front().context, 4) == 0u;
+        if (!m_pendingInvocations.empty() && running->invocations.empty() && !frontIsGsIrq)
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
@@ -1263,6 +1272,12 @@ int EeScheduler::setIrqHandlerEnabled(bool dmac, int id, bool enabled)
     return KE_OK;
 }
 
+namespace
+{
+    constexpr uint32_t kDStatAddress = 0x1000E010u;
+    constexpr uint32_t kDmacChannelCount = 10u;
+}
+
 int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
 {
     assertExecutor();
@@ -1277,6 +1292,18 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
         {
             mask &= ~(1u << cause);
         }
+        if (dmac && cause < kDmacChannelCount)
+        {
+            // EnableDmac/DisableDmac set the channel's D_STAT.CIM bit, which games
+            // may also toggle directly (write-one-to-toggle).
+            PS2Memory &memory = m_runtime.memory();
+            const uint32_t bit = 1u << (16u + cause);
+            const bool current = (memory.readIORegister(kDStatAddress) & bit) != 0u;
+            if (current != enabled)
+            {
+                memory.writeIORegister(kDStatAddress, bit);
+            }
+        }
     }
     return KE_OK;
 }
@@ -1284,10 +1311,21 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
 void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
 {
     assertExecutor();
-    const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
-    if (cause < 32u && (mask & (1u << cause)) == 0u)
+    if (dmac && cause < kDmacChannelCount)
     {
-        return;
+        // The DMAC interrupt reaches the CPU only for channels whose D_STAT.CIM bit is set.
+        if ((m_runtime.memory().readIORegister(kDStatAddress) & (1u << (16u + cause))) == 0u)
+        {
+            return;
+        }
+    }
+    else
+    {
+        const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
+        if (cause < 32u && (mask & (1u << cause)) == 0u)
+        {
+            return;
+        }
     }
     const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
     std::vector<EeIrqHandler> matching;
@@ -1793,6 +1831,18 @@ void EeScheduler::processPendingEvents()
     {
         processEvent(event);
     }
+    // Raise INTC cause 0 as soon as the GS sets SIGNAL or FINISH (rising edge), not at the next
+    // vblank. Alchemy's GS handler kicks the next queued DMA packet on FINISH; some scenes split a
+    // frame into ~30 packets, so vblank-only delivery cost one vblank per packet (~2 fps).
+    {
+        auto &gs = m_runtime.memory().gs();
+        const uint32_t events = static_cast<uint32_t>(gs.csr.load(std::memory_order_acquire)) & 0x3u;
+        const uint32_t rising = events & ~m_gsEventBitsSeen;
+        m_gsEventBitsSeen = events;
+        const uint32_t masked = static_cast<uint32_t>(gs.imr >> 8) & 0x3u;
+        if ((rising & ~masked) != 0u)
+            dispatchIrq(false, 0u);
+    }
 
     {
         std::lock_guard lock(m_eventMutex);
@@ -1938,6 +1988,24 @@ void EeScheduler::processEvent(const EeEvent &event)
             queueInvocation(std::move(invocation));
         }
         dispatchIrq(false, 2u);
+        {
+            // INTC cause 0 (GS): real hardware raises it when a GS CSR event bit
+            // (SIGNAL=0x1, FINISH=0x2, VSINT=0x8) is set and not masked in IMR
+            // (SIGMSK bit 8, FINISHMSK bit 9, VSMSK bit 11). The GS sets VSINT at
+            // every vblank start. Nothing else raises cause 0, so games that run
+            // their frame loop from a GS handler (e.g. Alchemy) stall. FINISH and
+            // SIGNAL are raised on their rising edge in processPendingEvents; any
+            // still unacknowledged are raised again here. The handler
+            // acknowledges by writing the bits back (W1C).
+            auto &gs = m_runtime.memory().gs();
+            gs.csr.fetch_or(0x8ull, std::memory_order_acq_rel);
+            const uint32_t pending = static_cast<uint32_t>(gs.csr.load(std::memory_order_acquire)) & 0xBu;
+            const uint32_t masked = static_cast<uint32_t>(gs.imr >> 8) & 0xBu;
+            if ((pending & ~masked) != 0u)
+            {
+                dispatchIrq(false, 0u);
+            }
+        }
         break;
     case EeEventType::ExternalWake:
         completeExternalWait(event.id, event.value, KE_OK);

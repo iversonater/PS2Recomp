@@ -1477,11 +1477,11 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_FINISH:
     {
+        // Submit queued work but don't wait for the rasterizer: the backend queue keeps
+        // later GS writes ordered, and readback/presentation sync on their own. Waiting
+        // here stalled the EE by several ms every frame.
         if (m_backend)
-        {
             m_backend->Flush();
-            m_backend->Sync(GSSyncReason::Finish);
-        }
         if (m_privRegs)
             m_privRegs->csr.fetch_or(0x2);
         break;

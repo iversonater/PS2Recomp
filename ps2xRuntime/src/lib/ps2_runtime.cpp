@@ -820,6 +820,11 @@ bool PS2Runtime::initialize(const char *title)
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
+        // raylib closes the window on Esc by default. Esc is a game key here
+        // (ps2_pad maps it to Circle) and controller layers such as Steam's
+        // desktop template send it for Start, so only the window's close
+        // button should quit.
+        SetExitKey(KEY_NULL);
         SetTargetFPS(60);
         if (m_debugUiInitCallback)
         {
@@ -1485,6 +1490,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
     RecompiledFunction targetFn = lookupFunction(targetPc);
     const uint32_t entryPc = ctx->pc;
+    const uint32_t entrySp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[29], 0));
     targetFn(rdram, ctx, this);
 
     if (isStopRequested() || ctx->pc == 0u)
@@ -1492,7 +1498,12 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    if (ctx->pc == entryPc)
+    // A function that returns without setting pc leaves it at its entry. But a recursive
+    // call that was preempted at its own entry also leaves pc == entryPc, with the stack
+    // still deeper than at our call. Treating that as a return resumed the caller on the
+    // callee's stack frame. Only take the shortcut when sp is back where it was.
+    if (ctx->pc == entryPc &&
+        static_cast<uint32_t>(_mm_extract_epi32(ctx->r[29], 0)) == entrySp)
     {
         ctx->pc = fallthroughPc;
     }

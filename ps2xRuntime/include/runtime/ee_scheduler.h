@@ -432,6 +432,8 @@ private:
     bool m_timeSliceExpired = false;
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
+    // GS CSR SIGNAL/FINISH bits seen at the last check, for rising-edge interrupt delivery.
+    uint32_t m_gsEventBitsSeen = 0;
     uint64_t m_eeCycle = 0;
     uint64_t m_iopPendingEeCycles = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
