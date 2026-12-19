@@ -8,6 +8,7 @@
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_log.h"
+#include <array>
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -901,18 +902,35 @@ namespace
 
     // The pages of a span as a mask. Queueing tests and marks several spans of a whole frame per primitive,
     // which bit by bit cost the GS thread more than 5% of its time in 3D scenes.
+    // The low n bits set, for n in [0, 512]: a span is the difference of two of these, which avoids the
+    // whole-mask shifts that made building it ~8% of the GS thread on texture-heavy screens.
+    const std::array<std::bitset<512>, 513> &lowPageMasks()
+    {
+        static const std::array<std::bitset<512>, 513> masks = []()
+        {
+            std::array<std::bitset<512>, 513> table{};
+            for (size_t n = 1; n <= 512u; ++n)
+            {
+                table[n] = table[n - 1];
+                table[n].set(n - 1);
+            }
+            return table;
+        }();
+        return masks;
+    }
+
     std::bitset<512> spanMask(const PageSpan &span)
     {
-        std::bitset<512> mask;
         if (span.count == 0u)
-            return mask;
+            return {};
+        const auto &low = lowPageMasks();
         if (span.count >= 512u)
-            return mask.set();
-        mask.set();
-        mask >>= 512u - span.count;
-        if (span.first + span.count <= 512u)
-            return mask << span.first;
-        return (mask << span.first) | (mask >> (512u - span.first));
+            return low[512];
+        const uint32_t first = span.first % 512u;
+        const uint32_t end = first + span.count;
+        if (end <= 512u)
+            return low[end] ^ low[first];
+        return (low[512] ^ low[first]) | low[end - 512u];
     }
 
     void markPages(std::bitset<512> &pages, const PageSpan &span)
@@ -3872,6 +3890,27 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         break;
     }
 
+    // Writes `pixels` pixels from src (nibbles from srcBit for 4-bit formats) a row run at a time,
+    // with the swizzle worked out per row (GSMem::WriteSpanFromTransfer) instead of per pixel.
+    const uint32_t srcBitsPerPixel = bytesPerPixel != 0u ? bytesPerPixel * 8u
+                                     : (dpsm == GS_PSM_T8 || dpsm == GS_PSM_T8H) ? 8u
+                                                                                : 4u;
+    auto writeRuns = [&](const uint8_t *src, uint32_t pixels) -> bool
+    {
+        uint32_t srcBit = 0u;
+        while (pixels > 0u && m_transferState.direction == 0u)
+        {
+            const uint32_t run = std::min({pixels, rrw - column, m_transferState.totalPixels - m_transferState.copiedPixels});
+            if (!GSMem::WriteSpanFromTransfer(dpsm, m_vram, dbp, dbw, dsax + column, m_transfer.trxpos.dsay + row,
+                                              run, src + (srcBit >> 3), srcBit & 7u))
+                return false;
+            srcBit += run * srcBitsPerPixel;
+            pixels -= run;
+            advancePixel(run);
+        }
+        return true;
+    };
+
     if (bytesPerPixel != 0u)
     {
         auto writeDirectPixel = [&](const uint8_t *bytes)
@@ -3894,10 +3933,12 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
             writeDirectPixel(m_uploadCarry.data());
         }
 
-        while (m_transferState.direction == 0u && sizeBytes - offset >= bytesPerPixel)
+        if (m_transferState.direction == 0u)
         {
-            writeDirectPixel(data + offset);
-            offset += bytesPerPixel;
+            const uint32_t whole = std::min<uint32_t>((sizeBytes - offset) / bytesPerPixel,
+                                                      m_transferState.totalPixels - m_transferState.copiedPixels);
+            writeRuns(data + offset, whole);
+            offset += whole * bytesPerPixel;
         }
 
         if (m_transferState.direction == 0u && offset < sizeBytes)
@@ -3905,6 +3946,15 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
             m_uploadCarryBytes = sizeBytes - offset;
             std::memcpy(m_uploadCarry.data(), data + offset, m_uploadCarryBytes);
         }
+        return;
+    }
+
+    if ((dpsm == GS_PSM_T8 || dpsm == GS_PSM_T8H || dpsm == GS_PSM_T4 || dpsm == GS_PSM_T4HL || dpsm == GS_PSM_T4HH) &&
+        offset < sizeBytes && m_transferState.direction == 0u)
+    {
+        // Indexed formats carry no partial pixels between calls: 4-bit uploads always resume on a byte.
+        const uint32_t available = (sizeBytes - offset) * (8u / srcBitsPerPixel);
+        writeRuns(data + offset, std::min<uint32_t>(available, m_transferState.totalPixels - m_transferState.copiedPixels));
         return;
     }
 

@@ -255,6 +255,41 @@ namespace GSMem
         }
     }
 
+    bool WriteSpanFromTransfer(u32 psm, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, const u8* src, u32 srcBit)
+    {
+        const auto bytes = [src](u32 size)
+        {
+            return [src, size](u32 i)
+            {
+                u32 value = 0u;
+                std::memcpy(&value, src + static_cast<usz>(i) * size, size);
+                return value;
+            };
+        };
+        const auto nibbles = [src, srcBit](u32 i)
+        {
+            const u32 bit = srcBit + i * 4u;
+            return static_cast<u32>((src[bit >> 3] >> (bit & 4u)) & 0x0Fu);
+        };
+        switch (static_cast<PixelStorageMode>(psm))
+        {
+        case C32: WriteSpan<C32>(PageTableC32, data, bp, bw, x, y, count, bytes(4u)); return true;
+        case C24: WriteSpan<C24>(PageTableC32, data, bp, bw, x, y, count, bytes(3u)); return true;
+        case C16: WriteSpan<C16>(PageTableC16, data, bp, bw, x, y, count, bytes(2u)); return true;
+        case C16S: WriteSpan<C16S>(PageTableC16S, data, bp, bw, x, y, count, bytes(2u)); return true;
+        case P8: WriteSpan<P8>(PageTableP8, data, bp, bw, x, y, count, bytes(1u)); return true;
+        case P8H: WriteSpan<P8H>(PageTableC32, data, bp, bw, x, y, count, bytes(1u)); return true;
+        case P4: WriteSpan<P4>(PageTableP4, data, bp, bw, x, y, count, nibbles); return true;
+        case P4HL: WriteSpan<P4HL>(PageTableC32, data, bp, bw, x, y, count, nibbles); return true;
+        case P4HH: WriteSpan<P4HH>(PageTableC32, data, bp, bw, x, y, count, nibbles); return true;
+        case Z32: WriteSpan<Z32>(PageTableZ32, data, bp, bw, x, y, count, bytes(4u)); return true;
+        case Z24: WriteSpan<Z24>(PageTableZ32, data, bp, bw, x, y, count, bytes(3u)); return true;
+        case Z16: WriteSpan<Z16>(PageTableZ16, data, bp, bw, x, y, count, bytes(2u)); return true;
+        case Z16S: WriteSpan<Z16S>(PageTableZ16S, data, bp, bw, x, y, count, bytes(2u)); return true;
+        default: return false;
+        }
+    }
+
     namespace
     {
         template <PixelStorageMode psm, const auto& table>

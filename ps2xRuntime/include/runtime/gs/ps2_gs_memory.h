@@ -538,6 +538,47 @@ namespace GSMem
 		return static_cast<PackedT>(0xFFFF00FFu);
 	}
 
+	// Write(), for `count` consecutive pixels of one row starting at (x, y): the same address arithmetic
+	// with the row's page, block and table row worked out once. get(i) returns pixel i's value.
+	template<PixelStorageMode psm, typename Get>
+	inline void WriteSpan(const typename PixelStorageTraits<psm>::PageLookupTableT& table, u8* data, u32 block, u32 bw,
+	                      u32 x, u32 y, u32 count, Get&& get)
+	{
+		using Traits = PixelStorageTraits<psm>;
+		using PackedT = typename Traits::PackedT;
+		constexpr auto page_extent = Traits::PageExtent();
+		const u32 rowPage = static_cast<u32>(Traits::PageId(block, bw, 0u, y));
+		const auto& tableRow = table[block % Traits::BlocksPerPage()][y % page_extent.y];
+		for (u32 i = 0; i < count; ++i)
+		{
+			const u32 px = x + i;
+			const u32 page = rowPage + px / page_extent.x;
+			const u32 pixel_addr = (page * Traits::PixelsPerPage()) + tableRow[px % page_extent.x];
+			const u32 bits = pixel_addr * UnpackedBitWidth(psm) + Traits::BitOffset();
+			const u32 byte_addr = (bits / 8) & (MEMORY_SIZE - sizeof(PackedT));
+			const u32 shift = bits % 8;
+			u8* ptr = &data[byte_addr];
+			PackedT value = static_cast<PackedT>(get(i));
+			if constexpr (psm == C24 || psm == Z24)
+			{
+				PackedT old;
+				std::memcpy(&old, ptr, sizeof(PackedT));
+				value = (old & 0xFF000000) | (value & 0x00FFFFFF);
+			}
+			else if constexpr (psm == P4 || psm == P4HL || psm == P4HH)
+			{
+				PackedT old;
+				std::memcpy(&old, ptr, sizeof(PackedT));
+				value = (old & ~(0x0F << shift)) | ((value & 0x0F) << shift);
+			}
+			std::memcpy(ptr, &value, sizeof(PackedT));
+		}
+	}
+
+	// Uploads `count` pixels of one row from host transfer bytes: 4/3/2/1 bytes per pixel by format, or
+	// nibbles for the 4-bit formats starting at bit `srcBit` of src. Returns false for an unknown psm.
+	bool WriteSpanFromTransfer(u32 psm, u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, const u8* src, u32 srcBit);
+
 	void InitLookupTables();
 
     // Shares swizzle, VRAM wrapping, and lane extraction with the direct reads.
