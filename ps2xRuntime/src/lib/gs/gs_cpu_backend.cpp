@@ -2248,9 +2248,31 @@ void GSCpuBackend::FlushNow()
     FlushPendingUnlocked(FlushReason::Idle);
 }
 
+namespace
+{
+    // PS2X_GS_DEFER_TEXFLUSH=0 ends the pending batch at every TEXFLUSH and texture upload, as before.
+    bool deferTextureFlush()
+    {
+        static const bool enabled = [] { const char *v = std::getenv("PS2X_GS_DEFER_TEXFLUSH"); return !(v && *v == '0'); }();
+        return enabled;
+    }
+}
+
 void GSCpuBackend::TextureFlushNow()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // Games send TEXFLUSH after nearly every texture upload (thousands a second), and ending the batch there
+    // left ~120 primitives per batch, so the raster workers spent much of each frame waking and waiting.
+    // The pending primitives can keep accumulating instead when flushing the texture cache changes nothing
+    // they read: the cache then holds no copy that differs from VRAM, so its pages read the same in place,
+    // and uploads that touch pages the batch uses still end it (UploadImageNow). The batch in flight
+    // finishes first, because finishing it rebuilds the cache state that this TEXFLUSH then clears.
+    WaitInFlightUnlocked();
+    if (deferTextureFlush() && !m_pending.empty() && !m_pendingTracked && m_vram && m_texturePageCache.MatchesVram(m_vram))
+    {
+        m_texturePageCache.Invalidate();
+        return;
+    }
     const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::TextureFlush);
     m_texturePageCache.Invalidate();
 }
@@ -4121,7 +4143,12 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch, const RasterContext &
 void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Transfer);
+    // An upload starting only records where it goes; UploadImageNow decides whether the pending batch must
+    // be drawn first. Copies within VRAM or back to the host read it now, so everything is drawn first.
+    if (command.direction == 0u && deferTextureFlush())
+        WaitInFlightUnlocked();
+    else
+        const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Transfer);
     m_transfer = command;
     m_transferState.x = command.trxpos.dsax;
     m_transferState.y = command.trxpos.dsay;
@@ -4140,7 +4167,22 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
 void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Transfer);
+    // The batch in flight always finishes first (see TextureFlushNow). The pending one is drawn first only if
+    // the upload writes a page it reads or writes; otherwise drawing it later reads the same bytes.
+    WaitInFlightUnlocked();
+    bool flushPending = !deferTextureFlush() || m_transferState.direction != 0u || m_transfer.trxreg.rrw == 0u ||
+                        m_transfer.trxreg.rrh == 0u;
+    if (!flushPending && !m_pending.empty())
+    {
+        const std::bitset<512> used = m_pendingTexturePages | m_pendingFullTexturePages | m_pendingWritePages;
+        const PageSpan target = pageSpan(m_transfer.bitbltbuf.dbp, std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
+                                         m_transfer.bitbltbuf.dpsm, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay,
+                                         m_transfer.trxpos.dsax + m_transfer.trxreg.rrw - 1u,
+                                         m_transfer.trxpos.dsay + m_transfer.trxreg.rrh - 1u);
+        flushPending = anyPage(used, target);
+    }
+    if (flushPending)
+        const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Transfer);
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
         return;
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
