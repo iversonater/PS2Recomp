@@ -1082,6 +1082,196 @@ uint32_t GSCpuBackend::RasterParticipants() const
     return m_rasterParticipants != 0u ? m_rasterParticipants : defaultRasterParticipants();
 }
 
+namespace
+{
+    // Highest texel column and row a textured primitive can sample, for working out which VRAM pages it
+    // reads. A texture's declared size (and region-clamp's 1024 limit) is often far larger than the area
+    // drawn from: a full-screen effect reading the other frame buffer declares 1024x512, which reaches into
+    // the buffer it draws to and forced every such effect onto the serial path. Texture coordinates across
+    // a primitive stay within the range of its vertices' (a projective map keeps that when every q has
+    // the same sign), so the vertices bound what it samples; one texel either side covers bilinear
+    // filtering and rounding. Returns the declared extent whenever that bound does not hold.
+    void sampledTexelExtent(const GSPrimitiveBatch &batch, uint32_t &extentU, uint32_t &extentV)
+    {
+        const GSDrawState &state = batch.state;
+        const auto &ctx = state.context;
+        const int texW = static_cast<int>(std::max<uint32_t>(state.textureWidth, 1u));
+        const int texH = static_cast<int>(std::max<uint32_t>(state.textureHeight, 1u));
+        const uint8_t wrapU = static_cast<uint8_t>(ctx.clamp & 0x3u);
+        const uint8_t wrapV = static_cast<uint8_t>((ctx.clamp >> 2) & 0x3u);
+        const uint16_t minU = static_cast<uint16_t>((ctx.clamp >> 4) & 0x3FFu);
+        const uint16_t maxU = static_cast<uint16_t>((ctx.clamp >> 14) & 0x3FFu);
+        const uint16_t minV = static_cast<uint16_t>((ctx.clamp >> 24) & 0x3FFu);
+        const uint16_t maxV = static_cast<uint16_t>((ctx.clamp >> 34) & 0x3FFu);
+        auto declared = [](uint8_t mode, int size, uint16_t regionMin, uint16_t regionMax) -> uint32_t
+        {
+            if (mode == 2u)
+                return 1024u;
+            if (mode == 3u)
+                return static_cast<uint32_t>(regionMin | regionMax) + 1u;
+            return static_cast<uint32_t>(size);
+        };
+        extentU = declared(wrapU, texW, minU, maxU);
+        extentV = declared(wrapV, texH, minV, maxV);
+
+        const uint32_t count = std::min<uint32_t>(batch.vertexCount, 3u);
+        if (count == 0u || wrapU == 3u || wrapV == 3u)
+            return;
+        if (!state.prim.fst)
+        {
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const double q = batch.vertices[i].q;
+                if (!std::isfinite(q) || std::fabs(q) < 1e-30 || (q < 0.0) != (batch.vertices[0].q < 0.0f))
+                    return;
+            }
+        }
+        const bool triangle = count == 3u && (state.prim.type == GS_PRIM_TRIANGLE || state.prim.type == GS_PRIM_TRISTRIP ||
+                                              state.prim.type == GS_PRIM_TRIFAN);
+        if (triangle)
+        {
+            // DrawTriangle samples at pixel centres (x + 0.5, y + 0.5) inside the scissored bounding box, keeps
+            // centres up to a small epsilon outside the edges, and interpolates S, T, Q (or U, V) linearly in
+            // screen space. So bound the coordinates over the box of those centres intersected with the
+            // triangle widened by more than that epsilon. Each texture coordinate is a linear or projective
+            // function there, so its extremes are at the corners of that polygon. A full-screen pass mapping
+            // texels 1:1 then needs only the rows it draws, without the row past its last one, which bilinear
+            // filtering fetches at zero weight.
+            struct Corner
+            {
+                double x, y, s, t, q;
+            };
+            const int ofx = ctx.xyoffset.ofx >> 4;
+            const int ofy = ctx.xyoffset.ofy >> 4;
+            Corner tri[3];
+            for (int i = 0; i < 3; ++i)
+            {
+                const GSVertex &vx = batch.vertices[i];
+                tri[i].x = static_cast<double>(vx.x - static_cast<float>(ofx));
+                tri[i].y = static_cast<double>(vx.y - static_cast<float>(ofy));
+                tri[i].s = state.prim.fst ? vx.u / 16.0 : static_cast<double>(vx.s);
+                tri[i].t = state.prim.fst ? vx.v / 16.0 : static_cast<double>(vx.t);
+                tri[i].q = state.prim.fst ? 1.0 : static_cast<double>(vx.q);
+            }
+            const double boxX0 = clampInt(static_cast<int>(std::floor(std::min({tri[0].x, tri[1].x, tri[2].x}))), ctx.scissor.x0, ctx.scissor.x1) + 0.5;
+            const double boxX1 = clampInt(static_cast<int>(std::ceil(std::max({tri[0].x, tri[1].x, tri[2].x}))), ctx.scissor.x0, ctx.scissor.x1) + 0.5;
+            const double boxY0 = clampInt(static_cast<int>(std::floor(std::min({tri[0].y, tri[1].y, tri[2].y}))), ctx.scissor.y0, ctx.scissor.y1) + 0.5;
+            const double boxY1 = clampInt(static_cast<int>(std::ceil(std::max({tri[0].y, tri[1].y, tri[2].y}))), ctx.scissor.y0, ctx.scissor.y1) + 0.5;
+            constexpr double kWiden = 1.0e-3; // barycentric slack, ten times DrawTriangle's edge epsilon
+            std::vector<Corner> poly;
+            poly.reserve(16);
+            for (int i = 0; i < 3; ++i)
+            {
+                const Corner &a = tri[i], &b = tri[(i + 1) % 3], &c = tri[(i + 2) % 3];
+                auto widen = [&](double va, double vb, double vc) { return (1.0 + 2.0 * kWiden) * va - kWiden * (vb + vc); };
+                poly.push_back({widen(a.x, b.x, c.x), widen(a.y, b.y, c.y), widen(a.s, b.s, c.s), widen(a.t, b.t, c.t), widen(a.q, b.q, c.q)});
+            }
+            auto clip = [&](auto inside, auto cross)
+            {
+                std::vector<Corner> out;
+                out.reserve(poly.size() + 4u);
+                for (size_t i = 0; i < poly.size(); ++i)
+                {
+                    const Corner &p = poly[i], &n = poly[(i + 1) % poly.size()];
+                    const bool pin = inside(p), nin = inside(n);
+                    if (pin)
+                        out.push_back(p);
+                    if (pin != nin)
+                    {
+                        const double f = cross(p, n);
+                        out.push_back({p.x + (n.x - p.x) * f, p.y + (n.y - p.y) * f, p.s + (n.s - p.s) * f, p.t + (n.t - p.t) * f,
+                                       p.q + (n.q - p.q) * f});
+                    }
+                }
+                poly.swap(out);
+            };
+            clip([&](const Corner &p) { return p.x >= boxX0; }, [&](const Corner &p, const Corner &n) { return (boxX0 - p.x) / (n.x - p.x); });
+            clip([&](const Corner &p) { return p.x <= boxX1; }, [&](const Corner &p, const Corner &n) { return (boxX1 - p.x) / (n.x - p.x); });
+            clip([&](const Corner &p) { return p.y >= boxY0; }, [&](const Corner &p, const Corner &n) { return (boxY0 - p.y) / (n.y - p.y); });
+            clip([&](const Corner &p) { return p.y <= boxY1; }, [&](const Corner &p, const Corner &n) { return (boxY1 - p.y) / (n.y - p.y); });
+            if (poly.empty())
+                return;
+            double cLoU = 0.0, cHiU = 0.0, cLoV = 0.0, cHiV = 0.0;
+            for (size_t i = 0; i < poly.size(); ++i)
+            {
+                const Corner &p = poly[i];
+                if (!state.prim.fst && ((p.q < 0.0) != (batch.vertices[0].q < 0.0f) || std::fabs(p.q) < 1e-30))
+                    return;
+                const double u = state.prim.fst ? p.s : p.s / std::fabs(p.q) * texW;
+                const double v = state.prim.fst ? p.t : p.t / std::fabs(p.q) * texH;
+                if (!std::isfinite(u) || !std::isfinite(v) || std::fabs(u) > 1e6 || std::fabs(v) > 1e6)
+                    return;
+                cLoU = i == 0u ? u : std::min(cLoU, u);
+                cHiU = i == 0u ? u : std::max(cHiU, u);
+                cLoV = i == 0u ? v : std::min(cLoV, v);
+                cHiV = i == 0u ? v : std::max(cHiV, v);
+            }
+            // Texels a coordinate range can give weight to: nearest takes the truncated coordinate; bilinear
+            // takes floor(c - 0.5) and the next texel, the latter only with a weight above zero. The slack
+            // covers float rounding in the rasterizer.
+            constexpr double kSlack = 1.0 / 1024.0;
+            auto texels = [&](double lo, double hi, int size, uint8_t mode, uint16_t regionMin, uint16_t regionMax, uint32_t current) -> uint32_t
+            {
+                int first, last;
+                if (state.linearFilter)
+                {
+                    first = static_cast<int>(std::floor(lo - 0.5 - kSlack));
+                    last = std::max(first, static_cast<int>(std::ceil(hi - 0.5 - kSlack)));
+                }
+                else
+                {
+                    first = static_cast<int>(std::floor(lo - kSlack));
+                    last = static_cast<int>(std::floor(hi + kSlack));
+                }
+                if (mode == 0u)
+                    return first >= 0 && last < size ? static_cast<uint32_t>(last) + 1u : current;
+                const int highest = wrapTextureCoordinate(last, size, mode, regionMin, regionMax);
+                return std::min<uint32_t>(static_cast<uint32_t>(std::max(highest, 0)) + 1u, current);
+            };
+            extentU = texels(cLoU, cHiU, texW, wrapU, minU, maxU, extentU);
+            extentV = texels(cLoV, cHiV, texH, wrapV, minV, maxV, extentV);
+            return;
+        }
+        double loU = 0.0, hiU = 0.0, loV = 0.0, hiV = 0.0;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const GSVertex &vertex = batch.vertices[i];
+            double u, v;
+            if (state.prim.fst)
+            {
+                u = vertex.u / 16.0;
+                v = vertex.v / 16.0;
+            }
+            else
+            {
+                const double q = vertex.q;
+                if (!std::isfinite(q) || std::fabs(q) < 1e-30 || (q < 0.0) != (batch.vertices[0].q < 0.0f))
+                    return;
+                u = static_cast<double>(vertex.s) / std::fabs(q) * texW;
+                v = static_cast<double>(vertex.t) / std::fabs(q) * texH;
+                if (!std::isfinite(u) || !std::isfinite(v) || std::fabs(u) > 1e6 || std::fabs(v) > 1e6)
+                    return;
+            }
+            loU = i == 0u ? u : std::min(loU, u);
+            hiU = i == 0u ? u : std::max(hiU, u);
+            loV = i == 0u ? v : std::min(loV, v);
+            hiV = i == 0u ? v : std::max(hiV, v);
+        }
+        auto bound = [](double lo, double hi, int size, uint8_t mode, uint16_t regionMin, uint16_t regionMax, uint32_t current) -> uint32_t
+        {
+            const int first = static_cast<int>(std::floor(lo)) - 1;
+            const int last = static_cast<int>(std::floor(hi)) + 1;
+            if (mode == 0u) // REPEAT: only a range inside one copy of the texture is narrower
+                return first >= 0 && last < size ? static_cast<uint32_t>(last) + 1u : current;
+            // CLAMP and REGION_CLAMP are monotonic, so the highest coordinate maps to the highest texel.
+            const int highest = wrapTextureCoordinate(last, size, mode, regionMin, regionMax);
+            return std::min<uint32_t>(static_cast<uint32_t>(std::max(highest, 0)) + 1u, current);
+        };
+        extentU = bound(loU, hiU, texW, wrapU, minU, maxU, extentU);
+        extentV = bound(loV, hiV, texH, wrapV, minV, maxV, extentV);
+    }
+}
+
 void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
 {
     const GSDrawState &state = batch.state;
@@ -1095,8 +1285,8 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
     if (state.prim.tme)
     {
         const auto &tex = ctx.tex0;
-        const uint32_t extentU = (ctx.clamp & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureWidth, 1u);
-        const uint32_t extentV = ((ctx.clamp >> 2) & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureHeight, 1u);
+        uint32_t extentU = 0u, extentV = 0u;
+        sampledTexelExtent(batch, extentU, extentV);
         texture = pageSpan(tex.tbp0, tex.tbw, tex.psm, 0u, 0u, extentU - 1u, extentV - 1u);
     }
     // T8H/T4HL/T4HH sample only the top byte of 32-bit words, which RGB24/Z24 writes leave alone, so
@@ -1104,6 +1294,9 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
     const bool topReader = texture.count != 0u && readsTopByteOnly(ctx.tex0.psm);
     const PageSpan frameTop = keepsTopByte(ctx.frame.psm) ? PageSpan{} : frame;
     const PageSpan depthTop = keepsTopByte(ctx.zbuf.psm) ? PageSpan{} : depth;
+    // With ZMSK set the primitive only reads depth, so sampling the depth buffer does not race its writes.
+    const PageSpan depthWritten = ctx.zbuf.zmask ? PageSpan{} : depth;
+    const PageSpan depthWrittenTop = ctx.zbuf.zmask ? PageSpan{} : depthTop;
     auto readsChanged = [&](const PageSpan &written, const PageSpan &writtenTop)
     {
         return topReader ? spansOverlap(texture, writtenTop) : spansOverlap(texture, written);
@@ -1111,7 +1304,7 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
 
     // A pixel's colour and depth must not share memory, and the primitive must not sample anything its
     // own writes change; otherwise it is drawn alone, in order.
-    if (spansOverlap(frame, depth) || (texture.count != 0u && (readsChanged(frame, frameTop) || readsChanged(depth, depthTop))))
+    if (spansOverlap(frame, depth) || (texture.count != 0u && (readsChanged(frame, frameTop) || readsChanged(depthWritten, depthWrittenTop))))
     {
         FlushPendingUnlocked(FlushReason::DrawAlone);
         GSStatTimer timer(kTimeAlone);
@@ -1120,7 +1313,7 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
         DrawPrimitive(batch);
         return;
     }
-    const bool selfAlias = texture.count != 0u && (spansOverlap(texture, frame) || spansOverlap(texture, depth));
+    const bool selfAlias = texture.count != 0u && (spansOverlap(texture, frame) || spansOverlap(texture, depthWritten));
     // Tracked batches log overwritten words through direct target addressing, and rely on every
     // primitive reading a texel before writing a pixel and on all of them writing the same pages.
     const bool samplesEveryPixel = state.prim.type == GS_PRIM_SPRITE || state.prim.type == GS_PRIM_TRIANGLE ||

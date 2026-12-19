@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <chrono>
+#include <ctime>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -475,6 +476,35 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         s_lastHeight = outHeight;
         s_hasUploadedFrame = true;
         return;
+    }
+
+    // Game frame rate: the game shows a new frame by pointing the display at the buffer it just drew, so
+    // each change of the latched display buffer is one game frame. Printed each second with the wall-clock
+    // time, so a moment a player reports can be matched to it.
+    if (s_perfLog && needsLatch)
+    {
+        static uint32_t s_fpsLastFbp = std::numeric_limits<uint32_t>::max();
+        static uint32_t s_gameFrames = 0u;
+        static uint32_t s_latchedTicks = 0u;
+        static auto s_fpsStart = std::chrono::steady_clock::now();
+        if (displayFbp != s_fpsLastFbp)
+        {
+            ++s_gameFrames;
+            s_fpsLastFbp = displayFbp;
+        }
+        ++s_latchedTicks;
+        const auto fpsNow = std::chrono::steady_clock::now();
+        const double fpsElapsed = std::chrono::duration<double>(fpsNow - s_fpsStart).count();
+        if (fpsElapsed >= 1.0)
+        {
+            const std::time_t wall = std::time(nullptr);
+            char stamp[16];
+            std::strftime(stamp, sizeof(stamp), "%H:%M:%S", std::localtime(&wall));
+            std::fprintf(stderr, "[fps] %s game_fps=%.1f vblanks=%.1f\n", stamp, s_gameFrames / fpsElapsed, s_latchedTicks / fpsElapsed);
+            s_gameFrames = 0u;
+            s_latchedTicks = 0u;
+            s_fpsStart = fpsNow;
+        }
     }
 
     if (s_perfLog && needsLatch && !s_scratch.empty() && width != 0u && height != 0u)
