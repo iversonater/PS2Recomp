@@ -608,6 +608,7 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+        m_memory.stopVif1Worker();
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -748,46 +749,69 @@ bool PS2Runtime::syncCoreSubsystems()
         return true;
     }
 
+    m_memory.syncVif1Worker();
     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                     { m_gs.processGIFPacket(data, size); });
     m_memory.setGifArbiter(&m_gifArbiter);
-    m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
+    // On the VIF1 worker thread the EE context is not touched: work is only queued there while
+    // the D/T stop bits are disabled (see the async gate below), so stoppedByD/T stay false.
+    auto vu1Context = [this]() -> R5900Context *
+    {
+        if (m_memory.onVif1WorkerThread())
+            return nullptr;
+        R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+        return cpuContext ? cpuContext : &m_cpuContext;
+    };
+    auto beginVu1 = [this](R5900Context *cpuContext)
+    {
+        m_vu1.state().dBitEnabled = cpuContext && (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+        m_vu1.state().tBitEnabled = cpuContext && (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+    };
+    auto endVu1 = [this](R5900Context *cpuContext)
+    {
+        if (!cpuContext)
+            return;
+        cpuContext->vu0_vpu_stat =
+            (cpuContext->vu0_vpu_stat & ~0x0600u) |
+            (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+            (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+    };
+    m_memory.setVu1MscalCallback([this, vu1Context, beginVu1, endVu1](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
-                                     {
-                                         cpuContext = &m_cpuContext;
-                                     }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     R5900Context *cpuContext = vu1Context();
+                                     beginVu1(cpuContext);
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
-    m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
+                                     endVu1(cpuContext); });
+    m_memory.setVu1MscntCallback([this, vu1Context, beginVu1, endVu1](uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
-                                     {
-                                         cpuContext = &m_cpuContext;
-                                     }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     R5900Context *cpuContext = vu1Context();
+                                     beginVu1(cpuContext);
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                     endVu1(cpuContext); });
+    m_memory.setVif1AsyncGate([this]() -> bool
+                              {
+                                  R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                                  if (!cpuContext)
+                                      cpuContext = &m_cpuContext;
+                                  if ((cpuContext->vu0_fbrst & ((1u << 10) | (1u << 11))) != 0u)
+                                      return false;
+                                  // Queued VU1 runs cannot stop on D/T, matching what they would report here.
+                                  cpuContext->vu0_vpu_stat &= ~0x0600u;
+                                  return true; });
+    m_memory.setVif1GsEventNotify([this]()
+                                  {
+                                      if (m_eeScheduler)
+                                          m_eeScheduler->postEvent(EeEvent{EeEventType::Dmac, 0u, 0u}); });
+    {
+        const char *vu1Thread = std::getenv("PS2X_VU1_THREAD");
+        if (!vu1Thread || std::strcmp(vu1Thread, "0") != 0)
+            m_memory.startVif1Worker();
+    }
     resetIop();
     m_vu0.reset();
     m_vu1.reset();

@@ -10,6 +10,9 @@
 #include <atomic>
 #include <iostream>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 #include "gs/ps2_gif_arbiter.h"
 #include "ps2_ipu.h"
@@ -343,6 +346,22 @@ public:
     uint8_t *getVU0Data() { return m_vu0Data; }
     const uint8_t *getVU0Data() const { return m_vu0Data; }
 
+    // VIF1/GIF worker thread (MTVU-style). When running, VIF1 DMA data (unpack, MPG, VU1
+    // microprograms, XGKICK/DIRECT) and GIF PATH3 packets are copied into a queue at DMA-kick
+    // time and processed in order on the worker; DMA completion is still reported immediately.
+    // EE-side code that reads or writes VU1 memory, VIF1/GIF registers or the GS frontend
+    // must call syncVif1Worker() first (a no-op on the worker itself or when the queue is empty).
+    void startVif1Worker();
+    void stopVif1Worker();
+    void syncVif1Worker();
+    bool onVif1WorkerThread() const { return m_vif1WorkerRunning.load(std::memory_order_acquire) && std::this_thread::get_id() == m_vif1WorkerId; }
+    // Called on the EE thread before work is queued; returning false keeps it on the EE thread.
+    using Vif1AsyncGate = std::function<bool()>;
+    void setVif1AsyncGate(Vif1AsyncGate gate) { m_vif1AsyncGate = std::move(gate); }
+    // Called on the worker when a job raises GS CSR SIGNAL/FINISH, so a sleeping EE notices it.
+    using Vif1GsEventNotify = std::function<void()>;
+    void setVif1GsEventNotify(Vif1GsEventNotify notify) { m_vif1GsEventNotify = std::move(notify); }
+
     bool isPath3Masked() const { return m_path3Masked; }
     void flushMaskedPath3Packets(bool drainImmediately = true);
 
@@ -435,6 +454,36 @@ public:
     std::vector<PendingTransfer> m_pendingVif1Transfers;
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
+
+    enum class Vif1JobKind : uint8_t
+    {
+        Vif1,
+        Path3,
+        Drain,
+    };
+    struct Vif1Job
+    {
+        Vif1JobKind kind = Vif1JobKind::Drain;
+        std::vector<uint8_t> data;
+    };
+    std::thread m_vif1Worker;
+    std::thread::id m_vif1WorkerId;
+    std::atomic<bool> m_vif1WorkerRunning{false};
+    std::atomic<uint32_t> m_vif1Outstanding{0};
+    std::mutex m_vif1JobMutex;
+    std::condition_variable m_vif1JobCv;
+    std::condition_variable m_vif1IdleCv;
+    std::deque<Vif1Job> m_vif1Jobs;
+    std::vector<std::vector<uint8_t>> m_vif1FreeBuffers;
+    bool m_vif1WorkerStop = false;
+    Vif1AsyncGate m_vif1AsyncGate;
+    Vif1GsEventNotify m_vif1GsEventNotify;
+    std::vector<Vif1Job> m_vif1Batch; // EE-side staging for one processPendingTransfers call
+    bool vif1AsyncAllowed();
+    void stageVif1Job(Vif1JobKind kind, const uint8_t *data, uint32_t size);
+    void stageVif1Job(Vif1JobKind kind, std::vector<uint8_t> &&data);
+    void flushVif1Batch();
+    void vif1WorkerLoop();
 
     struct CodeRegion
     {
