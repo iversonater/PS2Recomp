@@ -16,6 +16,12 @@
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#define PS2X_GS_SSE 1
+#else
+#define PS2X_GS_SSE 0
+#endif
 #include <condition_variable>
 #include <functional>
 #include <thread>
@@ -451,7 +457,7 @@ namespace
         uint8_t a;
     };
 
-    TextureCombineResult combineTexture(const GSTex0Reg &tex,
+    PS2_FORCE_INLINE TextureCombineResult combineTexture(const GSTex0Reg &tex,
                                         uint8_t vr,
                                         uint8_t vg,
                                         uint8_t vb,
@@ -887,6 +893,10 @@ namespace
     constexpr uint64_t kMaxPendingPixels = 1u << 22u;
     // Below this, waking the workers costs more than drawing the batch on the calling thread.
     constexpr uint64_t kMinParallelPixels = 16384u;
+    // A queued batch handed to the workers is drawn while this thread queues the next one, so it pays off
+    // at a much smaller size than work the caller waits for: on a 3D screen thousands of ~5K-pixel batches
+    // a second were drawn here serially (a recorded Select Monster second: 1.52 s -> 1.19 s replayed).
+    constexpr uint64_t kMinAsyncBatchPixels = 1024u;
 
     // T8H/T4HL/T4HH texels are the top byte of 32-bit words, which RGB24/Z24 writes never change, so such a
     // texture can share pages with a 24-bit colour or depth buffer without depending on what is drawn.
@@ -1291,7 +1301,7 @@ void GSCpuBackend::FlushPendingAsyncUnlocked(FlushReason reason)
     if (statsEnabled)
         gsStats().flushes[static_cast<size_t>(reason)].fetch_add(1u, std::memory_order_relaxed);
 
-    bool parallel = m_pendingPixels >= kMinParallelPixels && RasterParticipants() > 1u;
+    bool parallel = m_pendingPixels >= kMinAsyncBatchPixels && RasterParticipants() > 1u;
     // A tracked batch too small to wake the workers is still drawn as a band, on this thread: drawn serially
     // it would get palette loads queued in between wrong (see LoadClutNow).
     bool inlineBand = false;
@@ -3106,7 +3116,9 @@ uint32_t GSCpuBackend::SampleTexture(const TextureSampler &sampler, float s, flo
                              PrepareTextureAxis(texVf, texH, sampler.wrapV, sampler.minV, sampler.maxV, sampler.linear));
 }
 
-GSCpuBackend::TextureAxis GSCpuBackend::PrepareTextureAxis(float coordinate, int size, uint8_t mode, uint16_t regionMin, uint16_t regionMax, bool linear)
+// Inlined: returned through memory, the axis was written field by field and read back as wider loads,
+// which stalled store forwarding on every textured pixel.
+PS2_FORCE_INLINE GSCpuBackend::TextureAxis GSCpuBackend::PrepareTextureAxis(float coordinate, int size, uint8_t mode, uint16_t regionMin, uint16_t regionMax, bool linear)
 {
     TextureAxis axis{};
     if (!linear)
@@ -3514,17 +3526,66 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
             // row lets independent pixels overlap. Batched primitives never sample anything their batch's
             // writes change, so sampling a chunk before writing it reads the same texels, in the same order.
             constexpr int kChunk = 32;
-            int xs[kChunk];
-            float w0s[kChunk];
-            float w1s[kChunk];
-            float w2s[kChunk];
+            // Padded to whole vectors: the SIMD stages below read and write groups of four.
+            alignas(16) int xs[kChunk + 4];
+            alignas(16) float w0s[kChunk + 4];
+            alignas(16) float w1s[kChunk + 4];
+            alignas(16) float w2s[kChunk + 4];
+            alignas(16) float texUs[kChunk + 4];
+            alignas(16) float texVs[kChunk + 4];
             uint32_t texels[kChunk];
             TextureAxis axesU[kChunk];
             TextureAxis axesV[kChunk];
+#if PS2X_GS_SSE
+            // Every lane performs the scalar expressions' operations in the same order, and SSE single
+            // precision rounds exactly as the scalar code does, so the weights and coordinates are identical.
+            const __m128 sA0 = _mm_set1_ps(fy1 - fy2);
+            const __m128 sA1 = _mm_set1_ps(fy2 - fy0);
+            const __m128 sB0 = _mm_set1_ps((fx2 - fx1) * (py - fy2));
+            const __m128 sB1 = _mm_set1_ps((fx0 - fx2) * (py - fy2));
+            const __m128 sFx2 = _mm_set1_ps(fx2);
+            const __m128 sWinding = _mm_set1_ps(winding);
+            const __m128 sInv = _mm_set1_ps(invAbsDenom);
+            const __m128 sOne = _mm_set1_ps(1.0f);
+            const __m128 sNegEps = _mm_set1_ps(-kEdgeEpsilon);
+            const __m128 sHalf = _mm_set1_ps(0.5f);
+#endif
             for (int chunkX = spanX0; chunkX <= spanX1; chunkX += kChunk)
             {
                 const int chunkEnd = std::min(spanX1, chunkX + kChunk - 1);
                 int count = 0;
+#if PS2X_GS_SSE
+                for (int x = chunkX; x <= chunkEnd; x += 4)
+                {
+                    const __m128i lanes = _mm_add_epi32(_mm_set1_epi32(x), _mm_set_epi32(3, 2, 1, 0));
+                    const __m128 dx = _mm_sub_ps(_mm_add_ps(_mm_cvtepi32_ps(lanes), sHalf), sFx2);
+                    const __m128 w0 = _mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(sA0, dx), sB0), sWinding), sInv);
+                    const __m128 w1 = _mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(sA1, dx), sB1), sWinding), sInv);
+                    const __m128 w2 = _mm_sub_ps(_mm_sub_ps(sOne, w0), w1);
+                    const __m128 outside = _mm_or_ps(_mm_or_ps(_mm_cmplt_ps(w0, sNegEps), _mm_cmplt_ps(w1, sNegEps)),
+                                                     _mm_cmplt_ps(w2, sNegEps));
+                    int inside = ~_mm_movemask_ps(outside) & 0xF;
+                    if (chunkEnd - x < 3)
+                        inside &= (1 << (chunkEnd - x + 1)) - 1;
+                    if (inside == 0)
+                        continue;
+                    alignas(16) float l0[4], l1[4], l2[4];
+                    _mm_store_ps(l0, w0);
+                    _mm_store_ps(l1, w1);
+                    _mm_store_ps(l2, w2);
+                    for (int lane = 0; lane < 4; ++lane)
+                    {
+                        if ((inside >> lane) & 1)
+                        {
+                            xs[count] = x + lane;
+                            w0s[count] = l0[lane];
+                            w1s[count] = l1[lane];
+                            w2s[count] = l2[lane];
+                            ++count;
+                        }
+                    }
+                }
+#else
                 for (int x = chunkX; x <= chunkEnd; ++x)
                 {
                     float px = static_cast<float>(x) + 0.5f;
@@ -3537,10 +3598,61 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                     w2s[count] = w2;
                     count += (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon) ? 0 : 1;
                 }
+#endif
                 insidePixels += static_cast<uint64_t>(count);
                 // Texel coordinates exactly as SampleTexture derives them.
                 const float texWf = static_cast<float>(sampler.texW);
                 const float texHf = static_cast<float>(sampler.texH);
+#if PS2X_GS_SSE
+                for (int i = count; i < ((count + 3) & ~3); ++i)
+                {
+                    w0s[i] = 0.0f;
+                    w1s[i] = 0.0f;
+                    w2s[i] = 0.0f;
+                }
+                for (int i = 0; i < count; i += 4)
+                {
+                    const __m128 w0 = _mm_load_ps(w0s + i);
+                    const __m128 w1 = _mm_load_ps(w1s + i);
+                    const __m128 w2 = _mm_load_ps(w2s + i);
+                    auto interpolate = [&](float a, float b, float c)
+                    {
+                        return _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(a), w0), _mm_mul_ps(_mm_set1_ps(b), w1)),
+                                          _mm_mul_ps(_mm_set1_ps(c), w2));
+                    };
+                    __m128 texU, texV;
+                    if (state.prim.fst)
+                    {
+                        // float -> uint16_t truncates through a 32-bit integer.
+                        const __m128i mask16 = _mm_set1_epi32(0xFFFF);
+                        const __m128i iu = _mm_and_si128(_mm_cvttps_epi32(interpolate(v0.u, v1.u, v2.u)), mask16);
+                        const __m128i iv = _mm_and_si128(_mm_cvttps_epi32(interpolate(v0.v, v1.v, v2.v)), mask16);
+                        const __m128 sixteen = _mm_set1_ps(16.0f);
+                        texU = _mm_div_ps(_mm_cvtepi32_ps(iu), sixteen);
+                        texV = _mm_div_ps(_mm_cvtepi32_ps(iv), sixteen);
+                    }
+                    else
+                    {
+                        const __m128 is = interpolate(v0.s, v1.s, v2.s);
+                        const __m128 it = interpolate(v0.t, v1.t, v2.t);
+                        const __m128 iq = interpolate(v0.q, v1.q, v2.q);
+                        // fabsQ: q itself unless |q| <= 1e-8, then 1.
+                        const __m128 absQ = _mm_and_ps(iq, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF)));
+                        const __m128 useQ = _mm_cmpgt_ps(absQ, _mm_set1_ps(1.0e-8f));
+                        const __m128 q = _mm_or_ps(_mm_and_ps(useQ, iq), _mm_andnot_ps(useQ, sOne));
+                        const __m128 invQ = _mm_div_ps(sOne, q);
+                        texU = _mm_mul_ps(_mm_mul_ps(is, invQ), _mm_set1_ps(texWf));
+                        texV = _mm_mul_ps(_mm_mul_ps(it, invQ), _mm_set1_ps(texHf));
+                    }
+                    _mm_store_ps(texUs + i, texU);
+                    _mm_store_ps(texVs + i, texV);
+                }
+                for (int i = 0; i < count; ++i)
+                {
+                    axesU[i] = PrepareTextureAxis(texUs[i], sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU, sampler.linear);
+                    axesV[i] = PrepareTextureAxis(texVs[i], sampler.texH, sampler.wrapV, sampler.minV, sampler.maxV, sampler.linear);
+                }
+#else
                 for (int i = 0; i < count; ++i)
                 {
                     const float w0 = w0s[i], w1 = w1s[i], w2 = w2s[i];
@@ -3564,6 +3676,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                     axesU[i] = PrepareTextureAxis(texUf, sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU, sampler.linear);
                     axesV[i] = PrepareTextureAxis(texVf, sampler.texH, sampler.wrapV, sampler.minV, sampler.maxV, sampler.linear);
                 }
+#endif
                 for (int i = 0; i < count; ++i)
                 {
                     raster.beginSample(y, xs[i]);
@@ -3577,6 +3690,11 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                 constexpr bool staged = kFrame != kAnyTarget && kDepth != kAnyTarget;
                 SpanPixels span;
                 span.count = 0;
+#if PS2X_GS_SSE
+                const __m128 c0 = _mm_setr_ps(v0.r, v0.g, v0.b, v0.a);
+                const __m128 c1 = _mm_setr_ps(v1.r, v1.g, v1.b, v1.a);
+                const __m128 c2 = _mm_setr_ps(v2.r, v2.g, v2.b, v2.a);
+#endif
                 for (int i = 0; i < count; ++i)
                 {
                     const float w0 = w0s[i], w1 = w1s[i], w2 = w2s[i];
@@ -3584,10 +3702,22 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                     uint8_t r, g, b, a;
                     if (state.prim.iip)
                     {
+#if PS2X_GS_SSE
+                        // Same products and sums per channel; the two saturating packs clamp to 0..255.
+                        const __m128 sum = _mm_add_ps(_mm_add_ps(_mm_mul_ps(c0, _mm_set1_ps(w0)), _mm_mul_ps(c1, _mm_set1_ps(w1))),
+                                                      _mm_mul_ps(c2, _mm_set1_ps(w2)));
+                        const __m128i words = _mm_packs_epi32(_mm_cvttps_epi32(sum), _mm_setzero_si128());
+                        const uint32_t rgba = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(words, words)));
+                        r = static_cast<uint8_t>(rgba);
+                        g = static_cast<uint8_t>(rgba >> 8);
+                        b = static_cast<uint8_t>(rgba >> 16);
+                        a = static_cast<uint8_t>(rgba >> 24);
+#else
                         r = clampU8(static_cast<int>(v0.r * w0 + v1.r * w1 + v2.r * w2));
                         g = clampU8(static_cast<int>(v0.g * w0 + v1.g * w1 + v2.g * w2));
                         b = clampU8(static_cast<int>(v0.b * w0 + v1.b * w1 + v2.b * w2));
                         a = clampU8(static_cast<int>(v0.a * w0 + v1.a * w1 + v2.a * w2));
+#endif
                     }
                     else
                     {
