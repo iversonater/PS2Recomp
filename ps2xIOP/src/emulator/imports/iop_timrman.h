@@ -8,6 +8,7 @@ namespace ps2x::iop::detail
 {
     struct IopCpuState;
     class IopGuestExecutor;
+    class IopIntrman;
 
     class IopTimrman
     {
@@ -15,7 +16,9 @@ namespace ps2x::iop::detail
         void reset() noexcept;
 
         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
-        void serviceDue(uint64_t currentCycle, IopGuestExecutor &executor);
+        // Runs due timrman callbacks and, for timers a driver programs directly (SetTimerMode with the
+        // IRQ bits plus its own intrman handler), raises the timer's interrupt line.
+        void serviceDue(uint64_t currentCycle, IopGuestExecutor &executor, const IopIntrman *intrman = nullptr);
         [[nodiscard]] uint64_t nextEventCycle(uint64_t fallback) const noexcept;
 
     private:
@@ -46,6 +49,10 @@ namespace ps2x::iop::detail
             uint64_t overflowCycle = UINT64_MAX;
             bool configured = false;
             bool running = false;
+            // Mode-register flags of a directly programmed timer: 0x800 target reached, 0x1000 overflow.
+            // They read back with the mode and clear on that read, as on hardware.
+            uint32_t statusFlags = 0u;
+            bool irqArmed = false;
 
             Callback compareCallback;
             Callback overflowCallback;

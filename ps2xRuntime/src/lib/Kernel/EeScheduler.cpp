@@ -16,6 +16,8 @@
 
 namespace
 {
+    // How many checkpoints pass between host-clock checks for the wall-clock catch-up.
+    constexpr uint32_t kWallCheckIntervalCheckpoints = 256u;
     constexpr int KE_OK = 0;
     constexpr int KE_ERROR = -1;
     constexpr int KE_ILLEGAL_PRIORITY = -403;
@@ -118,6 +120,11 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
     m_iopPendingEeCycles = 0u;
+    m_wallCheckCountdown = 1u;
+    {
+        const char *wallClock = std::getenv("PS2X_WALLCLOCK");
+        m_wallClockCatchUp = !(wallClock && std::strcmp(wallClock, "0") == 0);
+    }
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
@@ -389,6 +396,38 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     {
         m_checkpointPending.store(true, std::memory_order_release);
         return true;
+    }
+    // Guest time must not fall behind real time. Deadlines fire once both their guest cycle and
+    // their host time are reached; when code burns host time while counting few guest cycles (a
+    // movie player busy-polling Timer0), guest time would crawl and vblanks, EE timers and the IOP's
+    // audio clock with it. Once the next deadline's host time has passed, jump the guest clock to it,
+    // as real hardware's clocks keep running however busy the EE is. Before that, keep the guest clock
+    // level with the host clock (the deadline's cycle minus the host time still to go), so a timer
+    // polled between vblanks advances smoothly: the movie player polls Timer0 until just before the
+    // second field, and if it only saw time move at vblanks it missed every field it aimed for and
+    // ran at half speed. PS2X_WALLCLOCK=0 disables this.
+    if (m_wallClockCatchUp && nextEventCycle != 0u && --m_wallCheckCountdown == 0u)
+    {
+        m_wallCheckCountdown = kWallCheckIntervalCheckpoints;
+        const int64_t hostTicks = m_nextDeadlineHostTicks.load(std::memory_order_acquire);
+        const int64_t nowTicks = std::chrono::steady_clock::now().time_since_epoch().count();
+        const uint64_t behind = nextEventCycle - m_eeCycle;
+        if (nowTicks >= hostTicks)
+        {
+            advanceGuestCycles(static_cast<uint32_t>(std::min<uint64_t>(behind, 0xFFFFFFFFull)));
+            flushIopCycles();
+            m_checkpointPending.store(true, std::memory_order_release);
+            return true;
+        }
+        using HostPeriod = std::chrono::steady_clock::period;
+        const uint64_t remainingHost = static_cast<uint64_t>(hostTicks - nowTicks);
+        const uint64_t remainingCycles = static_cast<uint64_t>(
+            static_cast<long double>(remainingHost) * HostPeriod::num * kEeClockHz / HostPeriod::den);
+        if (remainingCycles < behind)
+        {
+            advanceGuestCycles(static_cast<uint32_t>(std::min<uint64_t>(behind - remainingCycles, 0xFFFFFFFFull)));
+            flushIopCycles();
+        }
     }
 
     if (m_eeCycle < m_sliceEndCycle)
@@ -2188,6 +2227,7 @@ void EeScheduler::updateNextDeadline()
                                          return left.sequence < right.sequence;
                                      });
     m_nextDeadlineCycle.store(it->deadlineCycle, std::memory_order_release);
+    m_nextDeadlineHostTicks.store(it->hostDeadline.time_since_epoch().count(), std::memory_order_release);
 }
 
 bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const

@@ -618,7 +618,7 @@ namespace ps2x::iop::detail
                     advanceSpu2();
                     servicePendingDmaInterrupts();
                     servicePendingGuestCallbacks();
-                    timrman.serviceDue(totalCycles, *this);
+                    timrman.serviceDue(totalCycles, *this, &intrman);
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {

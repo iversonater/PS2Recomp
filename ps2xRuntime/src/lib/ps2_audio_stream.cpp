@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <thread>
 
 Spu2FrameRing::Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size_t maxLatencyFrames, size_t targetLatencyFrames)
     : m_samples((capacityFrames + 1u) * 2u),
@@ -166,6 +168,10 @@ struct Spu2AudioOutput::Impl
     Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames};
     bool started = false;
     bool unavailable = false;
+    // Muted runs with PS2X_AUDIO_NULLSINK=1 drain the ring at 48 kHz on a host thread instead of a
+    // device, so the [perf] underrun/drop counters mean the same as with sound on.
+    std::thread nullSink;
+    std::atomic<bool> stopNullSink{false};
 #if !defined(PLATFORM_VITA)
     AudioStream stream{};
 #endif
@@ -179,7 +185,25 @@ struct Spu2AudioOutput::Impl
         static const bool muted = [] { const char *v = std::getenv("PS2X_AUDIO_MUTE"); return v && *v && *v != '0'; }();
         if (muted)
         {
-            unavailable = true;
+            static const bool nullSinkWanted = [] { const char *v = std::getenv("PS2X_AUDIO_NULLSINK"); return v && *v && *v != '0'; }();
+            if (!nullSinkWanted)
+            {
+                unavailable = true;
+                return;
+            }
+            g_activeRing.store(&ring, std::memory_order_release);
+            nullSink = std::thread([this]()
+                                   {
+                                       constexpr size_t kChunk = kSpu2SampleRate / 100u;
+                                       int16_t buffer[kChunk * 2u];
+                                       auto next = std::chrono::steady_clock::now();
+                                       while (!stopNullSink.load(std::memory_order_acquire))
+                                       {
+                                           next += std::chrono::milliseconds(10);
+                                           std::this_thread::sleep_until(next);
+                                           ring.pop(buffer, kChunk);
+                                       } });
+            started = true;
             return;
         }
         // The device is opened with the window; until then audio is dropped, like on a muted TV.
@@ -201,6 +225,13 @@ struct Spu2AudioOutput::Impl
     ~Impl()
     {
 #if !defined(PLATFORM_VITA)
+        if (nullSink.joinable())
+        {
+            stopNullSink.store(true, std::memory_order_release);
+            nullSink.join();
+            g_activeRing.store(nullptr, std::memory_order_release);
+            return;
+        }
         if (started)
         {
             StopAudioStream(stream);
@@ -286,11 +317,11 @@ void Spu2AudioOutput::submit(const int16_t *samples, size_t frames)
 {
     static Spu2WavCapture capture;
     capture.append(samples, frames);
+    g_pushedFrames.fetch_add(frames, std::memory_order_relaxed); // counted even when muted
     if (!m_impl->started && !m_impl->unavailable)
         m_impl->start();
     if (m_impl->started)
     {
-        g_pushedFrames.fetch_add(frames, std::memory_order_relaxed);
         m_impl->ring.push(samples, frames);
     }
 }

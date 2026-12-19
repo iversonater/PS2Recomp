@@ -2,6 +2,7 @@
 
 #include "../core/iop_cpu.h"
 #include "../services/iop_rpc.h"
+#include "iop_intrman.h"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,14 @@ namespace ps2x::iop::detail
         constexpr std::array<uint8_t, 6> kWidths{16u, 16u, 16u, 32u, 32u, 32u};
         constexpr std::array<uint16_t, 6> kMaxPrescales{1u, 1u, 8u, 1u, 256u, 256u};
         constexpr std::array<uint8_t, 6> kIrqs{4u, 5u, 6u, 14u, 15u, 16u};
+
+        // Timer mode register bits (SetTimerMode writes them straight to the hardware register).
+        constexpr uint32_t kModeResetOnTarget = 0x0008u;
+        constexpr uint32_t kModeIrqOnTarget = 0x0010u;
+        constexpr uint32_t kModeIrqOnOverflow = 0x0020u;
+        constexpr uint32_t kModeIrqRepeat = 0x0040u;
+        constexpr uint32_t kStatusTargetReached = 0x0800u;
+        constexpr uint32_t kStatusOverflowReached = 0x1000u;
 
         uint32_t errorValue(int32_t error) noexcept
         {
@@ -123,7 +132,10 @@ namespace ps2x::iop::detail
         timer.counterBase = static_cast<uint32_t>(current);
         timer.counterBaseCycle = currentCycle;
 
-        if (timer.compareCallback.function != 0u)
+        const bool irqOnTarget = timer.irqArmed && (timer.liveMode & kModeIrqOnTarget) != 0u;
+        const bool irqOnOverflow = timer.irqArmed && (timer.liveMode & kModeIrqOnOverflow) != 0u;
+
+        if (timer.compareCallback.function != 0u || irqOnTarget)
         {
             const uint64_t modulus = timer.width == 16u ? (1ull << 16u) : (1ull << 32u);
             const uint64_t compare = timer.width == 16u ? (timer.compare & 0xFFFFu) : timer.compare;
@@ -133,7 +145,7 @@ namespace ps2x::iop::detail
             timer.compareCycle = currentCycle + ticksToCycles(timer, delta);
         }
 
-        if (timer.overflowCallback.function != 0u)
+        if (timer.overflowCallback.function != 0u || irqOnOverflow)
         {
             const uint64_t modulus = timer.width == 16u ? (1ull << 16u) : (1ull << 32u);
             uint64_t delta = modulus - current;
@@ -149,6 +161,7 @@ namespace ps2x::iop::detail
         timer.counterBaseCycle = currentCycle;
         timer.running = false;
         timer.liveMode = 0u;
+        timer.irqArmed = false;
         timer.compareCycle = UINT64_MAX;
         timer.overflowCycle = UINT64_MAX;
     }
@@ -231,9 +244,13 @@ namespace ps2x::iop::detail
                 stop(*timer, currentCycle);
             else
             {
+                // Writing the mode register restarts the counter and clears the reached flags.
                 timer->liveMode = a1;
                 timer->running = true;
+                timer->counterBase = 0u;
                 timer->counterBaseCycle = currentCycle;
+                timer->statusFlags = 0u;
+                timer->irqArmed = (a1 & (kModeIrqOnTarget | kModeIrqOnOverflow)) != 0u;
                 schedule(*timer, currentCycle);
             }
             setV0(0u);
@@ -242,8 +259,15 @@ namespace ps2x::iop::detail
         case 8: // GetTimerStatus
         case 17: // GetTimerMode
         {
-            const Timer *timer = timerFromId(a0);
-            setV0(timer ? timer->liveMode : errorValue(kIllegalTimerId));
+            Timer *timer = timerFromId(a0);
+            if (!timer)
+            {
+                setV0(errorValue(kIllegalTimerId));
+                return true;
+            }
+            // Both read the mode register, whose reached flags clear on read.
+            setV0(timer->liveMode | timer->statusFlags);
+            timer->statusFlags = 0u;
             return true;
         }
         case 9: // SetTimerCounter
@@ -414,7 +438,7 @@ namespace ps2x::iop::detail
         }
     }
 
-    void IopTimrman::serviceDue(uint64_t currentCycle, IopGuestExecutor &executor)
+    void IopTimrman::serviceDue(uint64_t currentCycle, IopGuestExecutor &executor, const IopIntrman *intrman)
     {
         if (m_servicing)
             return;
@@ -439,6 +463,24 @@ namespace ps2x::iop::detail
             const uint64_t dueCycle = compareDue ? timer.compareCycle : timer.overflowCycle;
             timer.compareCycle = UINT64_MAX;
             timer.overflowCycle = UINT64_MAX;
+
+            if (callback.function == 0u)
+            {
+                // A directly programmed timer: flag the event in the mode register and raise the line;
+                // the driver's own intrman handler reads the mode and acknowledges.
+                timer.statusFlags |= compareDue ? kStatusTargetReached : kStatusOverflowReached;
+                const bool resetToZero = !compareDue || (timer.liveMode & kModeResetOnTarget) != 0u;
+                const uint64_t period = ticksToCycles(timer, resetToZero && compareDue ? timer.compare : 0u);
+                timer.counterBase = resetToZero ? 0u : timer.compare;
+                timer.counterBaseCycle = currentCycle - dueCycle < period ? dueCycle : currentCycle;
+                if ((timer.liveMode & kModeIrqRepeat) == 0u)
+                    timer.irqArmed = false; // one-shot until the mode is written again
+                if (intrman)
+                    (void)intrman->dispatchInterrupt(timer.irq, executor);
+                if (timer.running)
+                    schedule(timer, currentCycle);
+                continue;
+            }
             const uint32_t result = callback.function != 0u
                                         ? executor.executeGuestFunctionWithBudget(callback.function,
                                                                                   callback.common,
