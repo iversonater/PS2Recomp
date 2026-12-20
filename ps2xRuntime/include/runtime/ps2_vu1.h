@@ -4,6 +4,9 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <vector>
+
+#include "types.h" // PS2_FORCE_INLINE, PS2_NOINLINE
 
 class GS;
 class PS2Memory;
@@ -36,8 +39,12 @@ struct VU1State
     uint32_t branchDelay;
 };
 
+struct VU1CompiledAccess;
+
 class VU1Interpreter
 {
+    friend struct VU1CompiledAccess;
+
 public:
     enum class Unit : uint8_t
     {
@@ -62,6 +69,17 @@ public:
 
     VU1State &state() { return m_state; }
     const VU1State &state() const { return m_state; }
+
+    // Recompiled microcode (see VU1CompiledAccess in src/lib/vu/ps2_vu1_inline.h), per 512-byte chunk
+    // of VU1 code memory: runs from the current pc while it stays in the chunk and returns -1 (pc left
+    // the chunk), 1 (program ended), 2 (cycle budget used up) or 3 (let the interpreter continue).
+    // Looked up by chunk index and VU1CompiledAccess::chunkKey (the chunk's bytes and flag liveness),
+    // so it matches whatever else is loaded around the chunk.
+    using CompiledChunk = int (*)(VU1Interpreter &vu, uint64_t budgetEnd, uint8_t *vuData, uint32_t dataSize,
+                                  GS &gs, PS2Memory *memory);
+    static constexpr uint32_t kCompiledChunkBytes = 0x200u;
+    static void registerCompiledChunk(uint32_t chunkIndex, uint64_t key, CompiledChunk chunk);
+    static uint64_t hashCode(const uint8_t *code, uint32_t codeSize);
 
 private:
     enum Pipeline : uint8_t
@@ -187,6 +205,10 @@ private:
     bool m_cachedCodeReadsFlags = true;
     bool m_flagsLive = true;
     DecodedInstructionPair m_uncachedDecoded{};
+    static constexpr uint32_t kCompiledChunkCount = 0x4000u / kCompiledChunkBytes;
+    std::array<CompiledChunk, kCompiledChunkCount> m_compiledChunks{}; // for the cached code, where registered
+    bool m_hasCompiledChunks = false;
+    uint64_t m_cachedCodeHash = 0; // only while PS2X_VU1_CODE_DUMP is set
 
     std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
     ScalarPipelineEntry m_fdiv{};
@@ -232,6 +254,10 @@ private:
     const DecodedInstructionPair &getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
     void computeFlagLiveness(uint32_t pairCount);
+    static CompiledChunk findCompiledChunk(uint32_t chunkIndex, uint64_t key);
+    int runCompiled(uint64_t budgetEnd, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory);
+    static bool codeDumpEnabled();
+    static void dumpCodeImage(const uint8_t *code, uint32_t codeSize, uint64_t hash, uint32_t chunkIndex);
 
     void execUpper(uint32_t instr);
     bool execUpperFast(uint32_t instr);
@@ -244,7 +270,7 @@ private:
         LowerSqi
     };
     // NOP, LQI and SQI (over half of all pairs in practice) inline; the rest goes to execLower.
-    inline void execLowerHot(const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory);
+    inline void execLowerHot(uint8_t lowerKind, uint32_t instr, uint32_t upperInstr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory);
 
     void applyDest(float *dst, const float *result, uint8_t dest);
     void applyDestAcc(const float *result, uint8_t dest);
@@ -284,11 +310,22 @@ private:
     void progressActiveXgkick();
     void finishXgkick();
     uint64_t calculatePairReadyCycle(const DecodedInstructionPair &decoded) const;
+    enum : int
+    {
+        kPairContinue = 0,
+        kPairEnded = 1,
+        kPairBudget = 2,
+        kCompiledFallback = 3
+    };
+    int execPair(const DecodedInstructionPair &decoded, uint64_t budgetEnd,
+                 uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t codeSize);
     void markPairWrites(const DecodedInstructionPair &decoded);
+    void advancePc(uint32_t codeSize);
+    bool applyEndBits(bool eBit, bool dBit, bool tBit, bool branchPair);
     bool pipelinesPending() const;
 
     // Defined here so it inlines into the hot FMAC paths.
-    float normalizeOperand(float value) const
+    PS2_FORCE_INLINE float normalizeOperand(float value) const
     {
         uint32_t bits = 0;
         std::memcpy(&bits, &value, sizeof(bits));

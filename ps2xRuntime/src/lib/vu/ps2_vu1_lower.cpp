@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+#include "ps2_vu1_inline.h"
 
 #include <cmath>
 #include <cstring>
@@ -76,103 +77,28 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         return;
 
     uint8_t opHi = (instr >> 25) & 0x7F;
-    const uint32_t pcMask = microAddressMask();
 
     // The lower instruction encoding uses bits 31:25 for the primary opcode
     switch (opHi)
     {
     case 0x00: // LQ (Load Quadword from VU data memory)
-    {
-        uint8_t it = FT(instr);  // VF destination
-        uint8_t is = VIS(instr); // VI base
-        uint8_t dest = (instr >> 21) & 0xF;
-        int16_t imm = IMM11(instr);
-        uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[is] + imm)) * 16u;
-        addr &= (dataSize - 1);
-        if (addr + 16 <= dataSize)
-        {
-            float tmp[4];
-            std::memcpy(tmp, vuData + addr, 16);
-            applyDest(m_state.vf[it], tmp, dest);
-        }
+        VU1CompiledAccess::lq(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x01: // SQ (Store Quadword to VU data memory)
-    {
-        uint8_t is = FS(instr);  // VF source
-        uint8_t it = VIT(instr); // VI base
-        uint8_t dest = (instr >> 21) & 0xF;
-        int16_t imm = IMM11(instr);
-        uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[it] + imm)) * 16u;
-        addr &= (dataSize - 1);
-        if (addr + 16 <= dataSize)
-        {
-            uint32_t words[4]{};
-            std::memcpy(words, m_state.vf[is], sizeof(words));
-            writeStore(addr, words, dest);
-        }
+        VU1CompiledAccess::sq(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x04: // ILW (Integer Load Word from VU data memory)
-    {
-        uint8_t it = VIT(instr); // VI destination
-        uint8_t is = VIS(instr); // VI base
-        uint8_t dest = (instr >> 21) & 0xF;
-        int16_t imm = IMM11(instr);
-        uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[is] + imm)) * 16u;
-        addr &= (dataSize - 1);
-        if (addr + 16 <= dataSize)
-        {
-            int comp = 0;
-            if (dest & 0x8)
-                comp = 0;
-            else if (dest & 0x4)
-                comp = 1;
-            else if (dest & 0x2)
-                comp = 2;
-            else
-                comp = 3;
-            uint32_t v;
-            std::memcpy(&v, vuData + addr + comp * 4, 4);
-            if (it != 0)
-                m_state.vi[it] = (int32_t)(int16_t)(v & 0xFFFF);
-        }
+        VU1CompiledAccess::ilw(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x05: // ISW (Integer Store Word to VU data memory)
-    {
-        uint8_t it = VIT(instr); // VI source
-        uint8_t is = VIS(instr); // VI base
-        uint8_t dest = (instr >> 21) & 0xF;
-        int16_t imm = IMM11(instr);
-        uint32_t addr = ((uint32_t)(int32_t)(m_state.vi[is] + imm)) * 16u;
-        addr &= (dataSize - 1);
-        if (addr + 16 <= dataSize)
-        {
-            const uint32_t val = static_cast<uint32_t>(static_cast<uint16_t>(m_state.vi[it] & 0xFFFF));
-            const uint32_t words[4] = {val, val, val, val};
-            writeStore(addr, words, dest);
-        }
+        VU1CompiledAccess::isw(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x08: // IADDIU
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = (int16_t)(instr & 0x7FF) | ((instr >> 10) & 0x7800);
-        if (it != 0)
-            m_state.vi[it] = (int16_t)(m_state.vi[is] + imm);
+        VU1CompiledAccess::iaddiu(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x09: // ISUBIU
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = (int16_t)(instr & 0x7FF) | ((instr >> 10) & 0x7800);
-        if (it != 0)
-            m_state.vi[it] = (int16_t)(m_state.vi[is] - imm);
+        VU1CompiledAccess::isubiu(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x10: // FCEQ
     {
         uint32_t imm24 = instr & 0xFFFFFF;
@@ -186,19 +112,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         return;
     }
     case 0x12: // FCAND
-    {
-        uint32_t imm24 = instr & 0xFFFFFF;
-        if (1 != 0)
-            m_state.vi[1] = ((m_state.clip & imm24) != 0) ? 1 : 0;
+        VU1CompiledAccess::fcand(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x13: // FCOR
-    {
-        uint32_t imm24 = instr & 0xFFFFFF;
-        if (1 != 0)
-            m_state.vi[1] = ((m_state.clip | imm24) == 0xFFFFFF) ? 1 : 0;
+        VU1CompiledAccess::fcor(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x14: // FSEQ
     {
         const uint8_t it = VIT(instr);
@@ -254,134 +172,38 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         return;
     }
     case 0x1C: // FCGET
-    {
-        const uint8_t it = VIT(instr);
-        if (it != 0)
-            m_state.vi[it] = static_cast<int32_t>(m_state.clip & 0x0FFFu);
+        VU1CompiledAccess::fcget(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x20: // B (unconditional branch)
-    {
-        int16_t imm = IMM11(instr);
-        uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
+        VU1CompiledAccess::b(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x21: // BAL (Branch and link)
-    {
-        uint8_t it = VIT(instr);
-        int16_t imm = IMM11(instr);
-        uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-        if (it != 0)
-            m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
+        VU1CompiledAccess::bal(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x24: // JR
-    {
-        uint8_t is = VIS(instr);
-        uint32_t target = ((uint32_t)(uint16_t)readBranchVi(is) * 8u) & pcMask;
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
+        VU1CompiledAccess::jr(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x25: // JALR
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        uint32_t target = ((uint32_t)(uint16_t)readBranchVi(is) * 8u) & pcMask;
-        if (it != 0)
-            m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
-        m_state.branchPending = true;
-        m_state.branchTarget = target;
-        m_state.branchDelay = 1;
+        VU1CompiledAccess::jalr(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x28: // IBEQ
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) == (int16_t)readBranchVi(it))
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
+        VU1CompiledAccess::ibeq(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x29: // IBNE
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) != (int16_t)readBranchVi(it))
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
+        VU1CompiledAccess::ibne(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x2C: // IBLTZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) < 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
+        VU1CompiledAccess::ibltz(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x2D: // IBGTZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) > 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
+        VU1CompiledAccess::ibgtz(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x2E: // IBLEZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) <= 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
+        VU1CompiledAccess::iblez(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x2F: // IBGEZ
-    {
-        uint8_t is = VIS(instr);
-        int16_t imm = IMM11(instr);
-        if ((int16_t)readBranchVi(is) >= 0)
-        {
-            uint32_t target = (m_state.pc + 8 + imm * 8) & pcMask;
-            m_state.branchPending = true;
-            m_state.branchTarget = target;
-            m_state.branchDelay = 1;
-        }
+        VU1CompiledAccess::ibgez(*this, instr, vuData, dataSize);
         return;
-    }
 
     case 0x40: // Lower1 / lower special. Bit31 set; low 6 bits select integer or special op.
     {
@@ -396,12 +218,10 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         switch (funct)
         {
         case 0x30: // IADD
-            if (viD != 0)
-                m_state.vi[viD] = (int16_t)(m_state.vi[viS] + m_state.vi[viT]);
+            VU1CompiledAccess::iadd(*this, instr, vuData, dataSize);
             return;
         case 0x31: // ISUB
-            if (viD != 0)
-                m_state.vi[viD] = (int16_t)(m_state.vi[viS] - m_state.vi[viT]);
+            VU1CompiledAccess::isub(*this, instr, vuData, dataSize);
             return;
         case 0x32: // IADDI
         {
@@ -411,12 +231,10 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             return;
         }
         case 0x34: // IAND
-            if (viD != 0)
-                m_state.vi[viD] = m_state.vi[viS] & m_state.vi[viT];
+            VU1CompiledAccess::iand(*this, instr, vuData, dataSize);
             return;
         case 0x35: // IOR
-            if (viD != 0)
-                m_state.vi[viD] = m_state.vi[viS] | m_state.vi[viT];
+            VU1CompiledAccess::ior(*this, instr, vuData, dataSize);
             return;
 
         case 0x3C:
@@ -428,18 +246,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             switch (funct2)
             {
             case 0x30: // MOVE
-            {
-                float tmp[4];
-                std::memcpy(tmp, m_state.vf[vfS], 16);
-                applyDest(m_state.vf[vfT], tmp, dest);
+                VU1CompiledAccess::move(*this, instr, vuData, dataSize);
                 return;
-            }
             case 0x31: // MR32 (rotate right by 32 bits = shift xyzw -> yzwx)
-            {
-                float tmp[4] = {m_state.vf[vfS][1], m_state.vf[vfS][2], m_state.vf[vfS][3], m_state.vf[vfS][0]};
-                applyDest(m_state.vf[vfT], tmp, dest);
+                VU1CompiledAccess::mr32(*this, instr, vuData, dataSize);
                 return;
-            }
             case 0x34: // LQI (Load Quadword, post-increment)
             {
                 uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;
@@ -565,16 +376,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                 return;
             }
             case 0x3D: // MFIR (Move From Integer Register)
-            {
-                float result[4];
-                int32_t val = (int32_t)(int16_t)(m_state.vi[viS] & 0xFFFF);
-                std::memcpy(&result[0], &val, 4);
-                result[1] = result[0];
-                result[2] = result[0];
-                result[3] = result[0];
-                applyDest(m_state.vf[vfT], result, dest);
+                VU1CompiledAccess::mfir(*this, instr, vuData, dataSize);
                 return;
-            }
             case 0x3E: // ILWR - integer load word from address in VI[is]
             {
                 uint32_t addr = ((uint32_t)(uint16_t)m_state.vi[viS]) * 16u;

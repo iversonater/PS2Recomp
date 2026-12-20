@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+#include "ps2_vu1_inline.h"
 
 #include <algorithm>
 #include <cfenv>
@@ -12,6 +13,8 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <vector>
 #include <ps2_log.h>
 #if defined(_MSC_VER)
@@ -137,43 +140,7 @@ float VU1Interpreter::normalizeResult(float value, uint32_t &laneFlags) const
     return value;
 }
 
-uint32_t VU1Interpreter::microAddressMask() const
-{
-    return m_unit == Unit::VU1 ? 0x3FFFu : 0x0FFFu;
-}
-
-int32_t VU1Interpreter::readBranchVi(uint8_t reg) const
-{
-    if (reg == 0u)
-        return 0;
-    if (m_viBranchBackupValid &&
-        m_viBranchBackupReg == reg)
-    {
-        return m_viBranchBackupValue;
-    }
-    return m_state.vi[reg];
-}
-
-void VU1Interpreter::recordViWriteForBranch(uint8_t reg, int32_t oldValue)
-{
-    if (reg == 0u)
-        return;
-    m_viBranchBackupValue = oldValue;
-    m_viBranchBackupReg = reg;
-    m_viBranchBackupValid = true;
-}
-
-void VU1Interpreter::applyDest(float *dst, const float *result, uint8_t dest)
-{
-    if (dest & 0x8u)
-        dst[0] = result[0];
-    if (dest & 0x4u)
-        dst[1] = result[1];
-    if (dest & 0x2u)
-        dst[2] = result[2];
-    if (dest & 0x1u)
-        dst[3] = result[3];
-}
+// microAddressMask, readBranchVi, recordViWriteForBranch and applyDest are inline in ps2_vu1_inline.h.
 
 void VU1Interpreter::applyDestAcc(const float *result, uint8_t dest)
 {
@@ -973,14 +940,6 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     m_xgkick.issueCycle = m_cycle;
 }
 
-void VU1Interpreter::advanceOneCycle()
-{
-    ++m_cycle;
-    // LSU commits become visible at the cycle boundary before PATH1 consumes
-    // its next qword from VU memory.
-    commitReadyPipelines();
-    progressXgkick();
-}
 
 void VU1Interpreter::advanceTo(uint64_t targetCycle)
 {
@@ -1007,61 +966,7 @@ void VU1Interpreter::flushPipelines()
         advanceOneCycle();
 }
 
-namespace
-{
-    inline uint32_t lowestBit(uint32_t mask)
-    {
-#if defined(_MSC_VER)
-        unsigned long index = 0;
-        _BitScanForward(&index, mask);
-        return static_cast<uint32_t>(index);
-#else
-        return static_cast<uint32_t>(__builtin_ctz(mask));
-#endif
-    }
-}
 
-inline void VU1Interpreter::execLowerHot(const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize,
-                                         GS &gs, PS2Memory *memory)
-{
-    const uint32_t instr = decoded.lower;
-    switch (decoded.lowerKind)
-    {
-    case LowerNop:
-        return;
-    case LowerLqi: // same as execLower's LQI
-    {
-        const uint8_t vfT = FT(instr), viS = VIS(instr), dest = DEST(instr);
-        const uint32_t addr = ((static_cast<uint32_t>(static_cast<uint16_t>(m_state.vi[viS])) * 16u)) & (dataSize - 1u);
-        if (addr + 16u <= dataSize)
-        {
-            float tmp[4];
-            std::memcpy(tmp, vuData + addr, 16);
-            applyDest(m_state.vf[vfT], tmp, dest);
-        }
-        if (viS != 0u)
-            m_state.vi[viS] = static_cast<int16_t>(m_state.vi[viS] + 1);
-        return;
-    }
-    case LowerSqi: // same as execLower's SQI
-    {
-        const uint8_t vfS = FS(instr), viT = VIT(instr), dest = DEST(instr);
-        const uint32_t addr = ((static_cast<uint32_t>(static_cast<uint16_t>(m_state.vi[viT])) * 16u)) & (dataSize - 1u);
-        if (addr + 16u <= dataSize)
-        {
-            uint32_t words[4];
-            std::memcpy(words, m_state.vf[vfS], sizeof(words));
-            writeStore(addr, words, dest);
-        }
-        if (viT != 0u)
-            m_state.vi[viT] = static_cast<int16_t>(m_state.vi[viT] + 1);
-        return;
-    }
-    default:
-        execLower(instr, vuData, dataSize, gs, memory, decoded.upper);
-        return;
-    }
-}
 
 void VU1Interpreter::finishDecodedPair(DecodedInstructionPair &decoded)
 {
@@ -1078,7 +983,7 @@ void VU1Interpreter::finishDecodedPair(DecodedInstructionPair &decoded)
     }
 
     const uint16_t viWrite = static_cast<uint16_t>(decoded.lowerUsage.viWrite & 0xFFFEu);
-    decoded.writtenVi = viWrite != 0u ? static_cast<uint8_t>(lowestBit(viWrite)) : 0u;
+    decoded.writtenVi = viWrite != 0u ? static_cast<uint8_t>(vu1detail::lowestBit(viWrite)) : 0u;
 
     decoded.vfReadCount = 0u;
     for (const InstructionUsage *usage : {&decoded.upperUsage, &decoded.lowerUsage})
@@ -1125,61 +1030,7 @@ void VU1Interpreter::finishDecodedPair(DecodedInstructionPair &decoded)
         addWrites(decoded.upperUsage, decoded.upperUsage.vfWrite);
 }
 
-__forceinline uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
-{
-    uint64_t ready = m_cycle;
-    bool vfPending = false;
-    for (uint32_t index = 0; index < decoded.vfReadRegCount; ++index)
-        vfPending |= m_vfRegReady[decoded.vfReadRegs[index]] > m_cycle;
-    if (vfPending)
-    {
-        const uint64_t *vfReady = m_vfReady[0].data();
-        for (uint32_t index = 0; index < decoded.vfReadCount; ++index)
-            ready = std::max(ready, vfReady[decoded.vfReadFlat[index]]);
-    }
-    for (uint32_t mask = decoded.viReadMask; mask != 0u; mask &= mask - 1u)
-        ready = std::max(ready, m_viReady[lowestBit(mask)]);
-    for (uint32_t mask = decoded.accReadLanes; mask != 0u; mask &= mask - 1u)
-        ready = std::max(ready, m_accReady[3u - lowestBit(mask)]);
 
-    if (decoded.lowerUsage.pipeline == PipelineFdiv && m_fdiv.valid)
-        ready = std::max(ready, m_fdiv.readyCycle);
-    if (decoded.lowerUsage.pipeline == PipelineEfu)
-        ready = std::max(ready, m_efuResourceReady);
-    if (decoded.lowerUsage.waitQ && m_fdiv.valid)
-        ready = std::max(ready, m_fdiv.readyCycle);
-    if (decoded.lowerUsage.waitP)
-    {
-        for (const ScalarPipelineEntry &entry : m_efu)
-            if (entry.valid)
-                ready = std::max(ready, entry.readyCycle);
-    }
-    if (decoded.lowerUsage.pipeline == PipelineXgkick && m_xgkick.active)
-        ready = std::max(ready, m_cycle + 1u);
-    return ready;
-}
-
-void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
-{
-    uint64_t *vfReady = m_vfReady[0].data();
-    for (uint32_t index = 0; index < decoded.vfWriteCount; ++index)
-    {
-        const uint64_t ready = m_cycle + decoded.vfWriteLatency[index];
-        const uint32_t flat = decoded.vfWriteFlat[index];
-        vfReady[flat] = ready;
-        uint64_t &regReady = m_vfRegReady[flat >> 2];
-        regReady = std::max(regReady, ready);
-    }
-
-    if (const uint32_t viWrite = decoded.lowerUsage.viWrite & 0xFFFEu; viWrite != 0u)
-    {
-        const uint64_t viReady = m_cycle + (decoded.lowerUsage.viLatency != 0u ? decoded.lowerUsage.viLatency : decoded.lowerUsage.latency);
-        for (uint32_t mask = viWrite; mask != 0u; mask &= mask - 1u)
-            m_viReady[lowestBit(mask)] = viReady;
-    }
-    for (uint32_t mask = decoded.upperUsage.accWrite & 0xFu; mask != 0u; mask &= mask - 1u)
-        m_accReady[3u - lowestBit(mask)] = m_cycle + kAccForwardLatency;
-}
 
 VU1Interpreter::InstructionUsage VU1Interpreter::decodeUpperUsage(uint32_t upper) const
 {
@@ -1769,6 +1620,133 @@ void VU1Interpreter::computeFlagLiveness(uint32_t pairCount)
     }
 }
 
+namespace
+{
+    struct CompiledChunkEntry
+    {
+        uint64_t key;
+        uint32_t index;
+        VU1Interpreter::CompiledChunk chunk;
+    };
+    std::vector<CompiledChunkEntry> &compiledChunks()
+    {
+        static std::vector<CompiledChunkEntry> chunks;
+        return chunks;
+    }
+    bool compiledProgramsEnabled()
+    {
+        // PS2X_VU1_RECOMPILED=0 runs every program in the interpreter.
+        static const bool enabled = []
+        {
+            const char *value = std::getenv("PS2X_VU1_RECOMPILED");
+            return !(value && value[0] == '0');
+        }();
+        return enabled;
+    }
+}
+
+void VU1Interpreter::registerCompiledChunk(uint32_t chunkIndex, uint64_t key, CompiledChunk chunk)
+{
+    compiledChunks().push_back({key, chunkIndex, chunk});
+}
+
+uint64_t VU1CompiledAccess::chunkKey(const uint8_t *code, const Pair *pairs, uint32_t chunkIndex)
+{
+    // The chunk's bytes. Flag liveness, the one decoded field that depends on other chunks, is
+    // read from the decode cache at run time, so it is not part of the key.
+    (void)pairs;
+    const uint32_t base = chunkIndex * VU1Interpreter::kCompiledChunkBytes;
+    return VU1Interpreter::hashCode(code + base, VU1Interpreter::kCompiledChunkBytes);
+}
+
+uint64_t VU1Interpreter::hashCode(const uint8_t *code, uint32_t codeSize)
+{
+    uint64_t hash = 1469598103934665603ull; // FNV-1a
+    for (uint32_t i = 0; i < codeSize; ++i)
+        hash = (hash ^ code[i]) * 1099511628211ull;
+    return hash;
+}
+
+VU1Interpreter::CompiledChunk VU1Interpreter::findCompiledChunk(uint32_t chunkIndex, uint64_t key)
+{
+    if (!compiledProgramsEnabled())
+        return nullptr;
+    for (const CompiledChunkEntry &entry : compiledChunks())
+        if (entry.key == key && entry.index == chunkIndex)
+            return entry.chunk;
+    return nullptr;
+}
+
+// Runs compiled chunks from the current pc until the program ends, the budget runs out, or the pc
+// reaches code without a compiled chunk (kCompiledFallback: the interpreter continues there).
+int VU1Interpreter::runCompiled(uint64_t budgetEnd, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory)
+{
+    if (!VU1CompiledAccess::constantRegsIntact(*this))
+        return kCompiledFallback;
+    for (;;)
+    {
+        const uint32_t pc = m_state.pc;
+        if ((pc & 7u) != 0u || pc >= m_cachedCodeSize)
+            return kCompiledFallback;
+        const CompiledChunk chunk = m_compiledChunks[pc / kCompiledChunkBytes];
+        if (!chunk)
+            return kCompiledFallback;
+        const int result = chunk(*this, budgetEnd, vuData, dataSize, gs, memory);
+        if (result != VU1CompiledAccess::kRedispatch)
+            return result;
+    }
+}
+
+// PS2X_VU1_CODE_DUMP=<dir>: the input for the microcode recompiler. When the interpreter runs a
+// chunk of VU1 code that has no compiled chunk, the code image goes to <dir>/vu1code_<hash>.bin
+// (16 KiB, once per image) and "<hash> <chunk>" to <dir>/vu1chunks.txt (once per pair).
+bool VU1Interpreter::codeDumpEnabled()
+{
+    static const bool enabled = []
+    {
+        const char *dir = std::getenv("PS2X_VU1_CODE_DUMP");
+        return dir && *dir;
+    }();
+    return enabled;
+}
+
+void VU1Interpreter::dumpCodeImage(const uint8_t *code, uint32_t codeSize, uint64_t hash, uint32_t chunkIndex)
+{
+    static const char *dir = std::getenv("PS2X_VU1_CODE_DUMP");
+    static std::mutex mutex;
+    static std::vector<uint64_t> images;
+    static std::vector<std::pair<uint64_t, uint32_t>> chunks;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (std::find(chunks.begin(), chunks.end(), std::make_pair(hash, chunkIndex)) != chunks.end())
+        return;
+    chunks.emplace_back(hash, chunkIndex);
+    char path[1024];
+    if (std::find(images.begin(), images.end(), hash) == images.end())
+    {
+        images.push_back(hash);
+        std::snprintf(path, sizeof(path), "%s/vu1code_%016llx.bin", dir, static_cast<unsigned long long>(hash));
+        if (FILE *file = std::fopen(path, "wb"))
+        {
+            std::fwrite(code, 1, codeSize, file);
+            std::fclose(file);
+        }
+    }
+    std::snprintf(path, sizeof(path), "%s/vu1chunks.txt", dir);
+    if (FILE *file = std::fopen(path, "a"))
+    {
+        std::fprintf(file, "%016llx %u\n", static_cast<unsigned long long>(hash), chunkIndex);
+        std::fclose(file);
+    }
+}
+
+std::vector<VU1Interpreter::DecodedInstructionPair> VU1CompiledAccess::decodeImage(const uint8_t *code, uint32_t codeSize)
+{
+    auto vu = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+    vu->rebuildDecodedCodeCache(code, codeSize, nullptr, 0u);
+    const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, VU1Interpreter::kMaxDecodedPairs);
+    return std::vector<Pair>(vu->m_decodedCodeCache.begin(), vu->m_decodedCodeCache.begin() + pairCount);
+}
+
 void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize,
                                              const PS2Memory *memory, uint64_t generation)
 {
@@ -1788,6 +1766,17 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
     }
     m_cachedCodeReadsFlags = readsFlags;
     computeFlagLiveness(pairCount);
+    m_compiledChunks.fill(nullptr);
+    m_hasCompiledChunks = false;
+    if (m_unit == Unit::VU1 && codeSize == kCompiledChunkCount * kCompiledChunkBytes)
+    {
+        for (uint32_t c = 0; c < kCompiledChunkCount; ++c)
+        {
+            m_compiledChunks[c] = findCompiledChunk(c, VU1CompiledAccess::chunkKey(vuCode, m_decodedCodeCache.data(), c));
+            m_hasCompiledChunks |= m_compiledChunks[c] != nullptr;
+        }
+    }
+    m_cachedCodeHash = codeDumpEnabled() ? hashCode(vuCode, codeSize) : 0u;
 
     m_cachedVuCode = vuCode;
     m_cachedMemory = memory;
@@ -1897,10 +1886,46 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const uint32_t cachedPairs = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
     // Later cycles commit in advanceOneCycle, right after the cycle count moves.
     commitReadyPipelines();
+    // Compiled chunks run where registered; the interpreter runs the rest and hands back to compiled
+    // code when the pc enters another chunk that has some. Both switch only between pairs.
+    const bool useCompiled = cacheTracked && m_hasCompiledChunks && codeSize == m_cachedCodeSize;
+    const bool dumping = cacheTracked && codeDumpEnabled();
+    bool tryCompiled = useCompiled;
+    uint32_t interpretedChunk = ~0u;
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
+        if (tryCompiled)
+        {
+            tryCompiled = false;
+            const int result = runCompiled(budgetEnd, vuData, dataSize, gs, memory);
+            if (result == kPairEnded)
+            {
+                programEnded = true;
+                break;
+            }
+            if (result == kPairBudget)
+                break;
+            // Interpret from here; try compiled code again once the pc reaches another chunk.
+            interpretedChunk = m_state.pc / kCompiledChunkBytes;
+            continue;
+        }
         if (m_state.pc + 8u > codeSize)
             break;
+        if (useCompiled || dumping)
+        {
+            const uint32_t chunkIndex = m_state.pc / kCompiledChunkBytes;
+            if (chunkIndex != interpretedChunk)
+            {
+                interpretedChunk = chunkIndex;
+                if (useCompiled && (m_state.pc & 7u) == 0u && chunkIndex < kCompiledChunkCount && m_compiledChunks[chunkIndex])
+                {
+                    tryCompiled = true;
+                    continue;
+                }
+                if (dumping)
+                    dumpCodeImage(vuCode, codeSize, m_cachedCodeHash, chunkIndex);
+            }
+        }
 
         // The code cannot change while VU1 runs, so a tracked cache stays valid for the whole run.
         const uint32_t pairIndex = m_state.pc >> 3;
@@ -1914,132 +1939,14 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             break;
         }
 
-        uint64_t readyCycle = calculatePairReadyCycle(decoded);
-        while (readyCycle > m_cycle)
-        {
-            if (readyCycle >= budgetEnd)
-            {
-                advanceTo(budgetEnd);
-                break;
-            }
-            advanceTo(readyCycle);
-            readyCycle = calculatePairReadyCycle(decoded);
-        }
-        if (m_cycle >= budgetEnd)
+        const int pairResult = execPair(decoded, budgetEnd, vuData, dataSize, gs, memory, codeSize);
+        if (pairResult == kPairBudget)
             break;
-
-        const uint8_t writtenVi = decoded.writtenVi;
-        const int32_t oldVi = m_state.vi[writtenVi];
-
-        if (decoded.iBit)
+        if (pairResult == kPairEnded)
         {
-            if (!execUpperFast(decoded.upper)) execUpper(decoded.upper);
-            float immediate = 0.0f;
-            std::memcpy(&immediate, &decoded.lower, sizeof(immediate));
-            m_state.i = normalizeOperand(immediate);
-        }
-        else if (decoded.upperVfShadowReg != 0u)
-        {
-            float oldVf[4]{};
-            float upperVf[4]{};
-            std::memcpy(oldVf,
-                        m_state.vf[decoded.upperVfShadowReg],
-                        sizeof(oldVf));
-            if (!execUpperFast(decoded.upper)) execUpper(decoded.upper);
-            std::memcpy(upperVf,
-                        m_state.vf[decoded.upperVfShadowReg],
-                        sizeof(upperVf));
-            std::memcpy(m_state.vf[decoded.upperVfShadowReg],
-                        oldVf,
-                        sizeof(oldVf));
-            execLowerHot(decoded, vuData, dataSize, gs, memory);
-            std::memcpy(m_state.vf[decoded.upperVfShadowReg],
-                        upperVf,
-                        sizeof(upperVf));
-        }
-        else
-        {
-            if (!execUpperFast(decoded.upper)) execUpper(decoded.upper);
-            // vf0 is constant. Microcode uses it as a discard destination to keep
-            // only the MAC flags, so the lower instruction must still read (0,0,0,1).
-            m_state.vf[0][0] = 0.0f;
-            m_state.vf[0][1] = 0.0f;
-            m_state.vf[0][2] = 0.0f;
-            m_state.vf[0][3] = 1.0f;
-            execLowerHot(decoded, vuData, dataSize, gs, memory);
-        }
-
-        m_viBranchBackupValid = false;
-
-        // VF, ACC and VI results are written immediately: every read of them stalls (calculatePairReadyCycle)
-        // until the writer's ready cycle (markPairWrites), so a queued write would already be committed.
-        // Branches that read a VI written by the previous pair get the old value via recordViWriteForBranch.
-        if (writtenVi != 0u)
-            m_state.vi[writtenVi] = static_cast<int16_t>(m_state.vi[writtenVi]);
-
-        markPairWrites(decoded);
-        if (writtenVi != 0u && decoded.lowerUsage.delaysNextBranchRead)
-            recordViWriteForBranch(writtenVi, oldVi);
-
-        m_state.vf[0][0] = 0.0f;
-        m_state.vf[0][1] = 0.0f;
-        m_state.vf[0][2] = 0.0f;
-        m_state.vf[0][3] = 1.0f;
-        m_state.vi[0] = 0;
-
-        uint32_t nextPc = m_state.pc + 8u;
-        if (nextPc >= codeSize)
-            nextPc = 0u;
-        m_state.pc = nextPc;
-
-        if (m_state.branchPending)
-        {
-            if (m_state.branchDelay == 0u)
-            {
-                m_state.pc = m_state.branchTarget & microAddressMask();
-                m_state.branchPending = false;
-            }
-            else
-            {
-                --m_state.branchDelay;
-            }
-        }
-
-        const bool dHalt = decoded.dBit && m_state.dBitEnabled;
-        const bool tHalt = decoded.tBit && m_state.tBitEnabled;
-        const bool haltBit = dHalt || tHalt;
-        const bool haltBranch = haltBit && decoded.lowerUsage.pipeline == PipelineBranch;
-
-        if (!(m_state.haltAfterDelaySlot | m_state.ebit | haltBit | decoded.eBit))
-        {
-            // Common case: no end or halt this pair.
-        }
-        else if (m_state.haltAfterDelaySlot)
-        {
-            m_state.stoppedByD = m_pendingHaltD;
-            m_state.stoppedByT = m_pendingHaltT;
             programEnded = true;
-        }
-        else if (m_state.ebit)
-            programEnded = true;
-        else if (haltBit && !haltBranch)
-        {
-            m_state.stoppedByD = dHalt;
-            m_state.stoppedByT = tHalt;
-            programEnded = true;
-        }
-        else if (decoded.eBit)
-            m_state.ebit = true;
-        else if (haltBranch)
-        {
-            m_state.haltAfterDelaySlot = true;
-            m_pendingHaltD = dHalt;
-            m_pendingHaltT = tHalt;
-        }
-
-        advanceOneCycle();
-        if (programEnded)
             break;
+        }
     }
 
     if (programEnded)

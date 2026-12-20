@@ -464,6 +464,19 @@ else()
     )
 endif()
 
+# Recompiled VU1 microcode (src/runner/vu1rec_*.cpp, large generated files of code chunks): built on
+# their own, outside unity batches and the PCH, so they compile in parallel.
+file(GLOB PS2X_VU1_RECOMPILED_SRC CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/vu1rec_*.cpp"
+)
+if(PS2X_VU1_RECOMPILED_SRC)
+    set_source_files_properties(${PS2X_VU1_RECOMPILED_SRC} PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION ON
+        SKIP_PRECOMPILE_HEADERS ON
+        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/bigobj>"
+    )
+endif()
+
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
     set_target_properties(ps2EntryRunner PROPERTIES
         UNITY_BUILD ON
