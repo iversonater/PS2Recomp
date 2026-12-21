@@ -115,8 +115,9 @@ namespace LauncherPlatform
 
     bool launchGame(const std::string &runner, const std::string &gameFile,
                     const std::vector<std::pair<std::string, std::string>> &env, const std::string &logPath,
-                    std::string &error)
+                    std::string &error, uintptr_t &game)
     {
+        game = 0;
         // Environment block: the launcher's own variables with the settings on top (sorted, as Windows wants).
         std::map<std::wstring, std::wstring> vars;
         std::map<std::wstring, std::wstring> upperToKey;
@@ -178,9 +179,23 @@ namespace LauncherPlatform
         if (ok)
         {
             CloseHandle(process.hThread);
-            CloseHandle(process.hProcess);
+            game = reinterpret_cast<uintptr_t>(process.hProcess);
         }
         return ok != FALSE;
+    }
+
+    void waitForGame(uintptr_t game)
+    {
+        if (!game)
+            return;
+        WaitForSingleObject(reinterpret_cast<HANDLE>(game), INFINITE);
+        CloseHandle(reinterpret_cast<HANDLE>(game));
+    }
+
+    void releaseGame(uintptr_t game)
+    {
+        if (game)
+            CloseHandle(reinterpret_cast<HANDLE>(game));
     }
 
     std::string pickFolder(const std::string &title, const std::string &start)
@@ -209,6 +224,7 @@ namespace LauncherPlatform
 
 #include <cstdio>
 #include <cstdlib>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace LauncherPlatform
@@ -224,8 +240,9 @@ namespace LauncherPlatform
 
     bool launchGame(const std::string &runner, const std::string &gameFile,
                     const std::vector<std::pair<std::string, std::string>> &env, const std::string &logPath,
-                    std::string &error)
+                    std::string &error, uintptr_t &game)
     {
+        game = 0;
         const pid_t pid = fork();
         if (pid < 0)
         {
@@ -247,8 +264,17 @@ namespace LauncherPlatform
             execl(runner.c_str(), runner.c_str(), gameFile.c_str(), static_cast<char *>(nullptr));
             _exit(127);
         }
+        game = static_cast<uintptr_t>(pid);
         return true;
     }
+
+    void waitForGame(uintptr_t game)
+    {
+        if (game)
+            waitpid(static_cast<pid_t>(game), nullptr, 0);
+    }
+
+    void releaseGame(uintptr_t) {}
 
     std::string pickFolder(const std::string &, const std::string &) { return {}; }
     std::string pickFile(const std::string &, const std::string &) { return {}; }

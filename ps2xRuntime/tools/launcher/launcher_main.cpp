@@ -32,9 +32,8 @@ namespace
         std::string runner;
         int resolution = 2; // index into kResolutions
         bool hdTextures = true;
-        std::string textureDir;
         bool xboxButtons = true;
-        std::string buttonDir;
+        std::string customTextureDir; // optional extra replacement folder (Advanced)
         int aspect = 0; // index into kAspects
         bool stretchMenus = false;
         bool fullscreen = false;
@@ -43,8 +42,11 @@ namespace
         std::string extraEnv;
     };
 
-    const char *kResolutions[] = {"Native (original PS2)", "2x", "4x", "8x"};
-    const char *kResolutionValues[] = {"1", "2", "4", "8"};
+    // paraLLEl-GS supersampling: 4 samples and up also doubles the output (high-resolution scanout);
+    // the higher counts only smooth edges further. Sizes are this game's 640x448 picture.
+    const char *kResolutions[] = {"Original - 640 x 448", "Original, smoothed - 640 x 448", "2x - 1280 x 896",
+                                  "2x, smoother - 1280 x 896", "2x, smoothest - 1280 x 896"};
+    const char *kResolutionValues[] = {"1", "2", "4", "8", "16"};
     const char *kAspects[] = {"4:3 (original)", "16:9 (widescreen)", "21:9 (ultrawide)", "32:9 (super ultrawide)"};
     const char *kAspectValues[] = {"4:3", "16:9", "64:27", "32:9"};
 
@@ -85,12 +87,13 @@ namespace
         return serial;
     }
 
-    std::string defaultTextureDir(const std::string &gameFile)
+    // Texture sets shipped with the launcher: textures/<serial>/hd (the HD pack) and
+    // textures/<serial>/xbox_buttons (Xbox button icons), in PCSX2's replacement format.
+    std::string bundledTextures(const std::string &gameFile, const char *set)
     {
-        const std::string documents = LauncherPlatform::documentsDir();
-        if (documents.empty() || gameFile.empty())
+        if (gameFile.empty())
             return {};
-        return utf8Of(pathOf(documents) / "PCSX2" / "textures" / pathOf(serialOf(gameFile)) / "replacements");
+        return utf8Of(pathOf(LauncherPlatform::executableDir()) / "textures" / pathOf(serialOf(gameFile)) / set);
     }
 
     Settings load()
@@ -116,11 +119,10 @@ namespace
             const bool on = value == "1" || value == "true";
             if (key == "game") s.gameFile = value;
             else if (key == "runner") s.runner = value;
-            else if (key == "resolution") s.resolution = std::clamp(std::atoi(value.c_str()), 0, 3);
+            else if (key == "resolution") s.resolution = std::clamp(std::atoi(value.c_str()), 0, 4);
             else if (key == "hd_textures") s.hdTextures = on;
-            else if (key == "texture_dir") s.textureDir = value;
             else if (key == "xbox_buttons") s.xboxButtons = on;
-            else if (key == "button_dir") s.buttonDir = value;
+            else if (key == "custom_textures") s.customTextureDir = value;
             else if (key == "aspect") s.aspect = std::clamp(std::atoi(value.c_str()), 0, 3);
             else if (key == "stretch_menus") s.stretchMenus = on;
             else if (key == "fullscreen") s.fullscreen = on;
@@ -133,10 +135,6 @@ namespace
                 s.extraEnv += value;
             }
         }
-        if (s.textureDir.empty())
-            s.textureDir = defaultTextureDir(s.gameFile);
-        if (s.buttonDir.empty() && !s.textureDir.empty())
-            s.buttonDir = utf8Of(pathOf(s.textureDir) / kButtonFolderName);
         return s;
     }
 
@@ -150,9 +148,8 @@ namespace
             << "runner=" << s.runner << "\n"
             << "resolution=" << s.resolution << "\n"
             << "hd_textures=" << s.hdTextures << "\n"
-            << "texture_dir=" << s.textureDir << "\n"
             << "xbox_buttons=" << s.xboxButtons << "\n"
-            << "button_dir=" << s.buttonDir << "\n"
+            << "custom_textures=" << s.customTextureDir << "\n"
             << "aspect=" << s.aspect << "\n"
             << "stretch_menus=" << s.stretchMenus << "\n"
             << "fullscreen=" << s.fullscreen << "\n"
@@ -164,18 +161,6 @@ namespace
             if (line.find('=') != std::string::npos)
                 out << "env=" << line << "\n";
         return static_cast<bool>(out);
-    }
-
-    // Whether child sits inside parent (both existing paths).
-    bool isInside(const std::string &child, const std::string &parent)
-    {
-        std::error_code ec;
-        const fs::path c = fs::weakly_canonical(pathOf(child), ec), p = fs::weakly_canonical(pathOf(parent), ec);
-        auto ci = c.begin();
-        for (auto pi = p.begin(); pi != p.end(); ++pi, ++ci)
-            if (ci == c.end() || *ci != *pi)
-                return false;
-        return true;
     }
 
     std::vector<std::pair<std::string, std::string>> environmentFor(const Settings &s)
@@ -190,27 +175,25 @@ namespace
             {"PS2X_DEBUG_UI", s.debugUi ? "1" : "0"},
         };
 
-        // Texture folders: the HD pack and the button icons, either of which may be off. The icons usually
-        // sit inside the pack (where PCSX2 finds them too); then the pack alone covers both, and leaving
-        // the icons out means skipping their folder.
-        const bool pack = s.hdTextures && exists(s.textureDir);
-        const bool buttons = s.xboxButtons && exists(s.buttonDir);
-        const bool buttonsInPack = exists(s.buttonDir) && exists(s.textureDir) && isInside(s.buttonDir, s.textureDir);
-        std::string dirs, skip;
-        if (pack)
+        // Texture folders, later ones winning: the bundled HD pack, then a custom folder, then the Xbox
+        // button icons (so they replace the PlayStation symbols in either). With PlayStation icons, any
+        // xbox_buttons subfolder in a custom folder (where PCSX2 packs may keep them) is left out too.
+        std::string dirs;
+        auto add = [&dirs](const std::string &dir)
         {
-            dirs = s.textureDir;
-            if (buttonsInPack && !buttons)
-                skip = utf8Of(pathOf(s.buttonDir).filename());
-            else if (buttons && !buttonsInPack)
-                dirs += ";" + s.buttonDir;
-        }
-        else if (buttons)
-        {
-            dirs = s.buttonDir;
-        }
+            if (!exists(dir))
+                return;
+            if (!dirs.empty())
+                dirs += ";";
+            dirs += dir;
+        };
+        if (s.hdTextures)
+            add(bundledTextures(s.gameFile, "hd"));
+        add(s.customTextureDir);
+        if (s.xboxButtons)
+            add(bundledTextures(s.gameFile, kButtonFolderName));
         env.push_back({"PS2X_TEX_REPLACE_DIR", dirs});
-        env.push_back({"PS2X_TEX_REPLACE_SKIP", skip});
+        env.push_back({"PS2X_TEX_REPLACE_SKIP", s.xboxButtons ? "" : kButtonFolderName});
 
         std::istringstream extra(s.extraEnv);
         std::string line;
@@ -225,13 +208,13 @@ namespace
         return env;
     }
 
-    // Starts the game with these settings; fills status with the outcome.
-    bool play(const Settings &s, std::string &status)
+    // Starts the game with these settings; fills status with the outcome and game with the running game.
+    bool play(const Settings &s, std::string &status, uintptr_t &game)
     {
         save(s);
         std::string error;
         const std::string log = utf8Of(pathOf(s.gameFile).parent_path() / "ps2x_log.txt");
-        if (LauncherPlatform::launchGame(s.runner, s.gameFile, environmentFor(s), log, error))
+        if (LauncherPlatform::launchGame(s.runner, s.gameFile, environmentFor(s), log, error, game))
         {
             status = "Game started. Its log is in " + log;
             return true;
@@ -319,9 +302,13 @@ int main(int argc, char *argv[])
         if (std::strcmp(argv[i], "--play") == 0)
         {
             std::string status;
-            const bool ok = exists(settings.gameFile) && exists(settings.runner) && play(settings, status);
+            uintptr_t game = 0;
+            const bool ok = exists(settings.gameFile) && exists(settings.runner) && play(settings, status, game);
             if (ok)
+            {
+                LauncherPlatform::waitForGame(game);
                 return 0;
+            }
             if (status.empty())
                 status = "Choose the game file in the launcher first.";
             std::fprintf(stderr, "%s\n", status.c_str());
@@ -362,6 +349,7 @@ int main(int argc, char *argv[])
     std::string status;
     bool statusIsError = false;
     bool quit = false;
+    uintptr_t game = 0; // a game this window started and closes for
 
     while (!quit && !WindowShouldClose())
     {
@@ -382,30 +370,30 @@ int main(int argc, char *argv[])
         heading("Game");
         ImGui::TextUnformatted("Game file (the disc's main executable)");
         pathRow("game", settings.gameFile, false, "Choose the game's main executable (for example SLUS_209.40)");
-        if (settings.textureDir.empty() && !settings.gameFile.empty())
-        {
-            settings.textureDir = defaultTextureDir(settings.gameFile);
-            settings.buttonDir = utf8Of(pathOf(settings.textureDir) / kButtonFolderName);
-        }
+
 
         heading("Graphics");
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 15.0f);
         ImGui::Combo("Resolution", &settings.resolution, kResolutions, IM_ARRAYSIZE(kResolutions));
-        hint("Native looks like the original console. Higher is sharper and needs a stronger GPU.");
-        ImGui::Checkbox("HD texture pack", &settings.hdTextures);
-        if (settings.hdTextures)
-            pathRow("pack", settings.textureDir, true, "Choose the texture replacement folder");
-        hint("Uses PCSX2-format replacement textures (PNG or DDS), so PCSX2 packs work as they are.");
-
-        ImGui::TextUnformatted("Button icons");
-        ImGui::SameLine(ImGui::GetFontSize() * 8.0f);
-        int buttons = settings.xboxButtons ? 0 : 1;
-        ImGui::RadioButton("Xbox", &buttons, 0);
-        ImGui::SameLine();
-        ImGui::RadioButton("PlayStation", &buttons, 1);
-        settings.xboxButtons = buttons == 0;
-        if (settings.xboxButtons)
-            pathRow("buttons", settings.buttonDir, true, "Choose the Xbox button texture folder");
+        hint("Original matches the console. 2x is sharper; smoother settings need a stronger GPU.");
+        const bool hasPack = exists(bundledTextures(settings.gameFile, "hd"));
+        const bool hasButtons = exists(bundledTextures(settings.gameFile, kButtonFolderName));
+        ImGui::BeginDisabled(!hasPack);
+        ImGui::Checkbox("HD textures", &settings.hdTextures);
+        ImGui::EndDisabled();
+        if (!hasPack)
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(not installed)");
+        }
+        ImGui::BeginDisabled(!hasButtons);
+        ImGui::Checkbox("Xbox button icons", &settings.xboxButtons);
+        ImGui::EndDisabled();
+        if (!hasButtons)
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(not installed)");
+        }
 
         heading("Display");
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 15.0f);
@@ -423,6 +411,8 @@ int main(int argc, char *argv[])
         if (ImGui::CollapsingHeader("Advanced"))
         {
             pathRow("runner", settings.runner, false, "Choose ps2EntryRunner");
+            ImGui::TextUnformatted("Custom texture folder (optional, PCSX2 format; wins over HD textures)");
+            pathRow("custom", settings.customTextureDir, true, "Choose a texture replacement folder");
             ImGui::TextUnformatted("Extra environment variables (NAME=value, one per line)");
             char buffer[4096];
             std::snprintf(buffer, sizeof(buffer), "%s", settings.extraEnv.c_str());
@@ -440,9 +430,17 @@ int main(int argc, char *argv[])
             ImGui::BeginDisabled();
         if (ImGui::Button("Play", ImVec2(ImGui::GetFontSize() * 7.0f, ImGui::GetFontSize() * 2.2f)))
         {
-            statusIsError = !play(settings, status);
+            uintptr_t started = 0;
+            statusIsError = !play(settings, status, started);
             if (!statusIsError && !settings.keepOpen)
+            {
+                game = started;
                 quit = true;
+            }
+            else
+            {
+                LauncherPlatform::releaseGame(started);
+            }
         }
         if (!ready)
             ImGui::EndDisabled();
@@ -471,5 +469,8 @@ int main(int argc, char *argv[])
     save(settings);
     rlImGuiShutdown();
     CloseWindow();
+    // Stay running (windowless) until the game exits, so Steam and similar launchers keep their overlay
+    // and controller settings for the whole session.
+    LauncherPlatform::waitForGame(game);
     return 0;
 }
