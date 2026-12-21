@@ -281,6 +281,54 @@ namespace
         return true;
     }
 
+    // The game's own "Q_" containers (card art, dialog faces, some screens): "Q_", u16 count, u32 data
+    // offset, count 16-byte rectangles (u32 position, u16 width, u16 height, u32, u32 end offset), a
+    // 256-entry 16-bit palette, then 8-bit pixels. Only single-image containers are taken: atlases are
+    // composed in GS memory in a way not worked out yet. The game pads each image with index 0 up to its
+    // power-of-two texture size and keys out index 0 (pure green) as transparent.
+    void scanQContainers(const std::vector<uint8_t> &data, const std::string &file, std::vector<IgbImage> &out)
+    {
+        for (size_t i = 0; i + 8 <= data.size(); i += 16)
+        {
+            if (data[i] != 'Q' || data[i + 1] != '_')
+                continue;
+            const uint32_t count = rd16(data.data() + i + 2);
+            const uint32_t dataOffset = rd32(data.data() + i + 4);
+            if (count != 1u || dataOffset != 8u + 16u * count + 0x200u)
+                continue;
+            const uint32_t w = rd16(data.data() + i + 12), h = rd16(data.data() + i + 14);
+            // Bigger images (full-screen character art) are drawn as several textures; not handled.
+            if (!w || !h || w > 256 || h > 256 || i + dataOffset + size_t(w) * h > data.size())
+                continue;
+            uint32_t pw = 1, ph = 1;
+            while (pw < w)
+                pw <<= 1;
+            while (ph < h)
+                ph <<= 1;
+            IgbImage img;
+            img.source = file + "@" + std::to_string(i);
+            img.name = "Q_ " + std::to_string(w) + "x" + std::to_string(h);
+            img.width = pw;
+            img.height = ph;
+            img.pfmt = 0x10000u;
+            img.bitsIdx = 8;
+            img.pixels.assign(size_t(pw) * ph, 0);
+            for (uint32_t y = 0; y < h; ++y)
+                std::memcpy(&img.pixels[size_t(y) * pw], data.data() + i + dataOffset + size_t(y) * w, w);
+            img.clut.resize(1024);
+            const uint8_t *pal = data.data() + i + 8 + 16 * count;
+            for (uint32_t k = 0; k < 256; ++k)
+            {
+                const uint32_t c = rd16(pal + 2 * k);
+                // Written with PC-style alpha (255 opaque) like the IGB palettes; build() halves it.
+                const uint32_t rgba = ((c & 0x1Fu) << 3) | (((c >> 5) & 0x1Fu) << 11) | (((c >> 10) & 0x1Fu) << 19) |
+                                      (k == 0 ? 0u : 0xFFu << 24);
+                std::memcpy(&img.clut[4 * k], &rgba, 4);
+            }
+            out.push_back(std::move(img));
+        }
+    }
+
     void scanFile(const fs::path &path, std::vector<IgbImage> &out, size_t &igbs)
     {
         FILE *f = std::fopen(path.string().c_str(), "rb");
@@ -313,6 +361,7 @@ namespace
                 at = m + 4;
             }
         }
+        scanQContainers(data, path.filename().string(), out);
     }
 }
 
