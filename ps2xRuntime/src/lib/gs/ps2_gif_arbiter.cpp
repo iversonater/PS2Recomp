@@ -1,4 +1,5 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
+#include "runtime/gs/gs_parallel.h"
 #include <algorithm>
 #include <cstring>
 
@@ -57,6 +58,7 @@ void GifArbiter::drain()
         auto &pkt = m_queue[i];
         if (!pkt.data.empty())
         {
+            GSParallel::gifPacket(static_cast<uint8_t>(pkt.pathId), pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
         }
     }

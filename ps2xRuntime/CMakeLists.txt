@@ -522,6 +522,21 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+
+# Optional GPU GS renderer: paraLLEl-GS (LGPL-3.0+, https://github.com/Arntzen-Software/parallel-gs),
+# chosen at run time with PS2X_GS_RENDERER=parallel. Point PS2X_PARALLEL_GS_DIR at a checkout with
+# its submodules.
+set(PS2X_PARALLEL_GS_DIR "" CACHE PATH "paraLLEl-GS source tree; empty builds without the GPU GS renderer")
+target_sources(ps2_runtime PRIVATE src/lib/gs/gs_parallel.cpp)
+if(PS2X_PARALLEL_GS_DIR)
+    set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
+    if(NOT CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+    add_subdirectory(${PS2X_PARALLEL_GS_DIR} ${CMAKE_CURRENT_BINARY_DIR}/parallel-gs EXCLUDE_FROM_ALL)
+    target_link_libraries(ps2_runtime PRIVATE parallel-gs)
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_PARALLEL_GS=1)
+endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime

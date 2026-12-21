@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_parallel.h"
 #include <algorithm>
 #include <cctype>
 
@@ -1983,6 +1984,7 @@ namespace
         for (size_t i = 0; i < pairCount; ++i)
         {
             runtime->gs().writeRegister(static_cast<uint8_t>(pairs[i].reg & 0xFFu), pairs[i].value);
+            GSParallel::registerWrite(static_cast<uint8_t>(pairs[i].reg & 0xFFu), pairs[i].value);
         }
     }
 

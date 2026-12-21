@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_parallel.h"
 #include "ps2_runtime.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
@@ -504,6 +505,27 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             s_gameFrames = 0u;
             s_latchedTicks = 0u;
             s_fpsStart = fpsNow;
+        }
+    }
+
+    // GPU renderer: show its latest scanout instead (the CPU frame above still drives the fps counter).
+    if (GSParallel::enabled())
+    {
+        static std::vector<uint8_t> s_gpuFrame;
+        uint32_t gpuWidth = 0u, gpuHeight = 0u;
+        uint64_t serial = 0u;
+        if (GSParallel::latestFrame(s_gpuFrame, gpuWidth, gpuHeight, serial) && gpuWidth != 0u && gpuHeight != 0u)
+        {
+            // The window texture is FB_WIDTH x FB_HEIGHT; a super-sampled scanout is point-sampled down.
+            const uint32_t step = std::max<uint32_t>((gpuWidth + FB_WIDTH - 1u) / FB_WIDTH,
+                                                     (gpuHeight + FB_HEIGHT - 1u) / FB_HEIGHT);
+            width = gpuWidth / step;
+            height = gpuHeight / step;
+            s_scratch.resize(static_cast<size_t>(width) * height * 4u);
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                    std::memcpy(&s_scratch[(static_cast<size_t>(y) * width + x) * 4u],
+                                &s_gpuFrame[(static_cast<size_t>(y) * step * gpuWidth + static_cast<size_t>(x) * step) * 4u], 4u);
         }
     }
 

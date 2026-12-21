@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_parallel.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
@@ -2728,6 +2729,36 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     m_seenGifCopy = true;
     m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
     gs.uploadImageNative(setupRegs[0], setupRegs[1], setupRegs[2], setupRegs[3], imageData, imageBytes);
+    if (GSParallel::enabled())
+    {
+        // The same upload as a GIF packet: A+D setup, then IMAGE in pieces of at most 0x7FFF qwords.
+        std::vector<uint8_t> gif;
+        const auto put64 = [&gif](uint64_t v)
+        {
+            const auto *p = reinterpret_cast<const uint8_t *>(&v);
+            gif.insert(gif.end(), p, p + 8);
+        };
+        put64(4ull | (1ull << 60)); // NLOOP 4, PACKED, NREG 1
+        put64(0xEull);              // A+D
+        static constexpr uint64_t kSetupRegs[4] = {0x50u, 0x51u, 0x52u, 0x53u}; // BITBLTBUF, TRXPOS, TRXREG, TRXDIR
+        for (int i = 0; i < 4; ++i)
+        {
+            put64(setupRegs[i]);
+            put64(kSetupRegs[i]);
+        }
+        for (uint32_t done = 0; done < imageBytes;)
+        {
+            const uint32_t qwords = std::min<uint32_t>((imageBytes - done) / 16u, 0x7FFFu);
+            if (qwords == 0u)
+                break;
+            const bool last = done + qwords * 16u >= imageBytes;
+            put64(uint64_t(qwords) | (uint64_t(last ? 1u : 0u) << 15) | (2ull << 58)); // IMAGE
+            put64(0u);
+            gif.insert(gif.end(), imageData + done, imageData + done + qwords * 16u);
+            done += qwords * 16u;
+        }
+        GSParallel::gifPacket(3u, gif.data(), static_cast<uint32_t>(gif.size()));
+    }
 
     m_ioRegisters[GIF_CHANNEL + 0x30u] = finalTadr;
     m_ioRegisters[GIF_CHANNEL + 0x40u] = 0u;
@@ -2807,6 +2838,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
         return false;
     if (!gs.processNativePackedGIFPacket(payload, payloadBytes))
         return false;
+    GSParallel::gifPacket(3u, payload, payloadBytes);
 
     m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
     m_seenGifCopy = true;

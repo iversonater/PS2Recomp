@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_parallel.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ThreadNaming.h"
 #include "runtime/gs/ps2_gs_common.h"
@@ -2053,6 +2054,16 @@ uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32
 
 void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
+    // With the GPU renderer showing the frames, PS2X_GS_CPU_DRAW=0 stops drawing them here too. Uploads
+    // and CLUT loads still land in this copy of local memory, but anything the guest reads back of
+    // drawn pixels then comes out stale.
+    static const bool s_skipDraw = []
+    {
+        const char *value = std::getenv("PS2X_GS_CPU_DRAW");
+        return GSParallel::enabled() && value && value[0] == '0';
+    }();
+    if (s_skipDraw)
+        return;
     if (!m_async)
     {
         WriteVramNow(psm, base, bw, x, y, value);

@@ -1,0 +1,376 @@
+// GPU GS renderer on paraLLEl-GS; see runtime/gs/gs_parallel.h. Every Granite and Vulkan type stays in
+// this file. One worker thread owns the Vulkan device and the GSInterface: the GIF arbiter and the
+// vblank hook only queue commands for it, so neither waits on the GPU.
+#include "runtime/gs/gs_parallel.h"
+
+#include "runtime/ps2_memory.h"
+
+#if PS2X_HAS_PARALLEL_GS
+#include "context.hpp"
+#include "device.hpp"
+#include "gs_interface.hpp"
+#include "thread_id.hpp"
+#endif
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+#if PS2X_HAS_PARALLEL_GS
+
+namespace
+{
+    using namespace ParallelGS;
+
+    // The display registers a vblank scans out with (GSRegisters holds atomics, so is not copyable).
+    struct DisplayRegs
+    {
+        uint64_t pmode, smode1, smode2, syncv, dispfb1, display1, dispfb2, display2, extbuf, extdata, extwrite, bgcolor;
+    };
+
+    struct Command
+    {
+        enum class Kind : uint8_t
+        {
+            Gif,
+            Register, // a GS register written outside GIF (HLE library stubs)
+            VSync,
+        } kind;
+        uint8_t path = 0; // Gif: 1..3; Register: the register address
+        std::vector<uint8_t> data; // GIF bytes
+        DisplayRegs regs{};        // VSync
+        uint64_t tick = 0;     // VSync
+        uint64_t value = 0;    // Register
+    };
+
+    class Renderer
+    {
+    public:
+        explicit Renderer(SuperSampling ssaa) : m_ssaa(ssaa)
+        {
+            m_thread = std::thread([this] { run(); });
+        }
+
+        ~Renderer()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_queueMutex);
+                m_quit = true;
+            }
+            m_queueReady.notify_all();
+            if (m_thread.joinable())
+                m_thread.join();
+        }
+
+        void push(Command &&command)
+        {
+            const size_t bytes = command.data.size() + 64u;
+            std::unique_lock<std::mutex> lock(m_queueMutex);
+            // Bounded: the producer waits rather than letting the GPU fall arbitrarily far behind.
+            m_queueSpace.wait(lock, [&] { return m_quit || m_failed || m_queuedBytes + bytes <= kMaxQueuedBytes; });
+            if (m_quit || m_failed)
+                return;
+            m_queuedBytes += bytes;
+            m_queue.push_back(std::move(command));
+            lock.unlock();
+            m_queueReady.notify_one();
+        }
+
+        bool latestFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, uint64_t &serial)
+        {
+            std::lock_guard<std::mutex> lock(m_frameMutex);
+            if (m_frameSerial == 0)
+                return false;
+            rgba = m_frame;
+            width = m_frameWidth;
+            height = m_frameHeight;
+            serial = m_frameSerial;
+            return true;
+        }
+
+    private:
+        static constexpr size_t kMaxQueuedBytes = 64u << 20;
+
+        void run()
+        {
+            Util::register_thread_index(0);
+            if (!init())
+            {
+                std::fprintf(stderr, "[gs:parallel] init failed; no GPU frames will be shown\n");
+                std::lock_guard<std::mutex> lock(m_queueMutex);
+                m_failed = true;
+                m_queue.clear();
+                m_queueSpace.notify_all();
+                return;
+            }
+            for (;;)
+            {
+                Command command;
+                {
+                    std::unique_lock<std::mutex> lock(m_queueMutex);
+                    m_queueReady.wait(lock, [&] { return m_quit || !m_queue.empty(); });
+                    if (m_quit)
+                        break;
+                    command = std::move(m_queue.front());
+                    m_queue.pop_front();
+                    m_queuedBytes -= command.data.size() + 64u;
+                }
+                m_queueSpace.notify_all();
+                if (command.kind == Command::Kind::Gif)
+                    m_iface.gif_transfer(command.path - 1u, command.data.data(), command.data.size());
+                else if (command.kind == Command::Kind::Register)
+                    m_iface.write_register(static_cast<RegisterAddr>(command.path), command.value);
+                else
+                    vsync(command.regs);
+            }
+            m_device->wait_idle();
+        }
+
+        bool init()
+        {
+            if (!Vulkan::Context::init_loader(nullptr))
+                return false;
+            m_context = std::make_unique<Vulkan::Context>();
+            if (!m_context->init_instance_and_device(nullptr, 0, nullptr, 0,
+                                                     Vulkan::CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT))
+                return false;
+            m_device = std::make_unique<Vulkan::Device>();
+            m_device->set_context(*m_context);
+            m_device->init_frame_contexts(4);
+            GSOptions options = {};
+            options.super_sampling = m_ssaa;
+            if (!m_iface.init(m_device.get(), options))
+                return false;
+            std::fprintf(stderr, "[gs:parallel] paraLLEl-GS ready on %s, SSAA x%u\n",
+                         m_device->get_gpu_properties().deviceName, static_cast<uint32_t>(m_ssaa));
+            return true;
+        }
+
+        void vsync(const DisplayRegs &regs)
+        {
+            // The display registers, where paraLLEl-GS keeps them (its copy of the privileged block).
+            auto &priv = const_cast<PrivRegisterState &>(m_iface.get_priv_register_state());
+            const auto set = [](auto &field, uint64_t value)
+            { std::memcpy(&field, &value, sizeof(value)); };
+            set(priv.pmode, regs.pmode);
+            set(priv.smode1, regs.smode1);
+            if (regs.smode1 == 0u)
+            {
+                // The port's SetGsCrt doesn't write SMODE1 (the BIOS does on hardware); without it
+                // paraLLEl-GS finds no video mode and scans out nothing. This game runs NTSC.
+                priv.smode1.CMOD = SMODE1Bits::CMOD_NTSC;
+                priv.smode1.LC = SMODE1Bits::LC_ANALOG;
+            }
+            set(priv.smode2, regs.smode2);
+            set(priv.syncv, regs.syncv);
+            set(priv.dispfb1, regs.dispfb1);
+            set(priv.display1, regs.display1);
+            set(priv.dispfb2, regs.dispfb2);
+            set(priv.display2, regs.display2);
+            set(priv.extbuf, regs.extbuf);
+            set(priv.extdata, regs.extdata);
+            set(priv.extwrite, regs.extwrite);
+            set(priv.bgcolor, regs.bgcolor);
+
+            VSyncInfo info = {};
+            info.phase = m_field;
+            m_field ^= 1u;
+            info.dst_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            info.dst_stage = VK_PIPELINE_STAGE_2_COPY_BIT;
+            info.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
+            info.adapt_to_internal_horizontal_resolution = true;
+            info.force_progressive = true;
+            info.anti_blur = true;
+            info.high_resolution_scanout = static_cast<uint32_t>(m_ssaa) >= static_cast<uint32_t>(SuperSampling::X4);
+
+            m_iface.flush();
+            const ScanoutResult result = m_iface.vsync(info);
+            if (result.image)
+                readBack(*result.image);
+            m_device->next_frame_context();
+        }
+
+        void readBack(const Vulkan::Image &image)
+        {
+            const uint32_t width = image.get_width();
+            const uint32_t height = image.get_height();
+            const VkDeviceSize bytes = VkDeviceSize(width) * height * 4u;
+            if (!m_readback || m_readback->get_create_info().size < bytes)
+            {
+                Vulkan::BufferCreateInfo info = {};
+                info.size = bytes;
+                info.domain = Vulkan::BufferDomain::CachedHost;
+                info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                m_readback = m_device->create_buffer(info);
+            }
+            auto cmd = m_device->request_command_buffer();
+            cmd->copy_image_to_buffer(*m_readback, image, 0, {}, {width, height, 1}, 0, 0,
+                                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
+            cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+            Vulkan::Fence fence;
+            m_device->submit(cmd, &fence);
+            fence->wait();
+
+            const auto *pixels = static_cast<const uint8_t *>(
+                m_device->map_host_buffer(*m_readback, Vulkan::MEMORY_ACCESS_READ_BIT, 0, bytes));
+            const VkFormat format = image.get_format();
+            if (format != m_loggedFormat)
+            {
+                m_loggedFormat = format;
+                std::fprintf(stderr, "[gs:parallel] scanout %ux%u format %d\n", width, height, static_cast<int>(format));
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_frameMutex);
+                m_frame.assign(pixels, pixels + bytes);
+                if (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB)
+                    for (size_t i = 0; i < m_frame.size(); i += 4u)
+                        std::swap(m_frame[i], m_frame[i + 2u]);
+                for (size_t i = 3; i < m_frame.size(); i += 4u)
+                    m_frame[i] = 0xFFu; // the window shows it opaque
+                m_frameWidth = width;
+                m_frameHeight = height;
+                ++m_frameSerial;
+            }
+            m_device->unmap_host_buffer(*m_readback, Vulkan::MEMORY_ACCESS_READ_BIT, 0, bytes);
+        }
+
+        SuperSampling m_ssaa;
+        std::thread m_thread;
+        std::mutex m_queueMutex;
+        std::condition_variable m_queueReady, m_queueSpace;
+        std::deque<Command> m_queue;
+        size_t m_queuedBytes = 0;
+        bool m_quit = false;
+        bool m_failed = false;
+
+        std::unique_ptr<Vulkan::Context> m_context;
+        std::unique_ptr<Vulkan::Device> m_device;
+        GSInterface m_iface;
+        Vulkan::BufferHandle m_readback;
+        uint32_t m_field = 0;
+        VkFormat m_loggedFormat = VK_FORMAT_UNDEFINED;
+
+        std::mutex m_frameMutex;
+        std::vector<uint8_t> m_frame;
+        uint32_t m_frameWidth = 0, m_frameHeight = 0;
+        uint64_t m_frameSerial = 0;
+    };
+
+    std::unique_ptr<Renderer> &renderer()
+    {
+        static std::unique_ptr<Renderer> instance;
+        return instance;
+    }
+
+    SuperSampling ssaaFromEnv()
+    {
+        const char *value = std::getenv("PS2X_GS_SSAA");
+        const int factor = value ? std::atoi(value) : 1;
+        switch (factor)
+        {
+        case 2: return SuperSampling::X2;
+        case 4: return SuperSampling::X4;
+        case 8: return SuperSampling::X8;
+        case 16: return SuperSampling::X16;
+        default: return SuperSampling::X1;
+        }
+    }
+}
+
+namespace GSParallel
+{
+    bool enabled()
+    {
+        static const bool on = []
+        {
+            const char *value = std::getenv("PS2X_GS_RENDERER");
+            if (!value || std::strcmp(value, "parallel") != 0)
+                return false;
+            renderer() = std::make_unique<Renderer>(ssaaFromEnv());
+            return true;
+        }();
+        return on;
+    }
+
+    void gifPacket(uint8_t path, const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (!enabled() || path < 1u || path > 3u || sizeBytes < 16u)
+            return;
+        Command command{Command::Kind::Gif};
+        command.path = path;
+        command.data.assign(data, data + (sizeBytes & ~15u));
+        renderer()->push(std::move(command));
+    }
+
+    void registerWrite(uint8_t reg, uint64_t value)
+    {
+        if (!enabled())
+            return;
+        Command command{Command::Kind::Register};
+        command.path = reg;
+        command.value = value;
+        renderer()->push(std::move(command));
+    }
+
+    void vsync(const GSRegisters &regs, uint64_t tick)
+    {
+        if (!enabled())
+            return;
+        Command command{Command::Kind::VSync};
+        command.regs.pmode = regs.pmode;
+        command.regs.smode1 = regs.smode1;
+        command.regs.smode2 = regs.smode2;
+        command.regs.syncv = regs.syncv;
+        command.regs.dispfb1 = regs.dispfb1;
+        command.regs.display1 = regs.display1;
+        command.regs.dispfb2 = regs.dispfb2;
+        command.regs.display2 = regs.display2;
+        command.regs.extbuf = regs.extbuf;
+        command.regs.extdata = regs.extdata;
+        command.regs.extwrite = regs.extwrite;
+        command.regs.bgcolor = regs.bgcolor;
+        command.tick = tick;
+        renderer()->push(std::move(command));
+    }
+
+    bool latestFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, uint64_t &serial)
+    {
+        return enabled() && renderer()->latestFrame(rgba, width, height, serial);
+    }
+
+    void shutdown()
+    {
+        renderer().reset();
+    }
+}
+#else // built without paraLLEl-GS
+
+namespace GSParallel
+{
+    bool enabled()
+    {
+        static const bool warned = []
+        {
+            const char *value = std::getenv("PS2X_GS_RENDERER");
+            if (value && std::strcmp(value, "parallel") == 0)
+                std::fprintf(stderr, "[gs:parallel] this build has no paraLLEl-GS (set PS2X_PARALLEL_GS_DIR); using the CPU renderer\n");
+            return true;
+        }();
+        (void)warned;
+        return false;
+    }
+    void gifPacket(uint8_t, const uint8_t *, uint32_t) {}
+    void registerWrite(uint8_t, uint64_t) {}
+    void vsync(const GSRegisters &, uint64_t) {}
+    bool latestFrame(std::vector<uint8_t> &, uint32_t &, uint32_t &, uint64_t &) { return false; }
+    void shutdown() {}
+}
+
+#endif

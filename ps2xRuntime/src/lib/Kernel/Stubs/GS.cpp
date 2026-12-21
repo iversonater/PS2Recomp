@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_parallel.h"
 #include "Common.h"
 #include "GS.h"
 #include "ps2_log.h"
@@ -138,11 +139,17 @@ namespace ps2_stubs
 
             runtime->memory().syncVif1Worker();
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.testa.reg & 0xFFu), clear.testa.value);
+            GSParallel::registerWrite(static_cast<uint8_t>(clear.testa.reg & 0xFFu), clear.testa.value);
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.prim.reg & 0xFFu), clear.prim.value);
+            GSParallel::registerWrite(static_cast<uint8_t>(clear.prim.reg & 0xFFu), clear.prim.value);
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.rgbaq.reg & 0xFFu), clear.rgbaq.value);
+            GSParallel::registerWrite(static_cast<uint8_t>(clear.rgbaq.reg & 0xFFu), clear.rgbaq.value);
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.xyz2a.reg & 0xFFu), clear.xyz2a.value);
+            GSParallel::registerWrite(static_cast<uint8_t>(clear.xyz2a.reg & 0xFFu), clear.xyz2a.value);
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.xyz2b.reg & 0xFFu), clear.xyz2b.value);
+            GSParallel::registerWrite(static_cast<uint8_t>(clear.xyz2b.reg & 0xFFu), clear.xyz2b.value);
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.testb.reg & 0xFFu), clear.testb.value);
+            GSParallel::registerWrite(static_cast<uint8_t>(clear.testb.reg & 0xFFu), clear.testb.value);
         }
 
         void writePacketBuilderCurrent(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr, uint32_t currentAddr);
