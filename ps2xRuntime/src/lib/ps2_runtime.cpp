@@ -2656,8 +2656,8 @@ void PS2Runtime::run()
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        // The frame fills the largest box of the display aspect (4:3 unless widescreen) that fits.
-        const float aspect = PS2Aspect::displayAspect();
+        // The frame fills the largest box of the display aspect that fits (4:3 unless the scene is widened).
+        const float aspect = PS2Aspect::presentAspect();
         const float dstWidth = std::min(screenWidth, screenHeight * aspect);
         const float dstHeight = dstWidth / aspect;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
