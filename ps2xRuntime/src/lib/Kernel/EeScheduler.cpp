@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_parallel.h"
+#include "runtime/ps2_display_aspect.h"
 #include "runtime/ee_scheduler.h"
 
 #include "ps2_log.h"
@@ -1997,6 +1998,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         GSParallel::vsync(m_runtime.memory().gs(), m_vsyncTick);
+        PS2Aspect::runVblankHook(m_runtime.memory().getRDRAM());
         if ((m_vsyncTick & 1u) != 0u)
         {
             m_runtime.memory().gs().csr.fetch_or(0x2000ull, std::memory_order_acq_rel);
