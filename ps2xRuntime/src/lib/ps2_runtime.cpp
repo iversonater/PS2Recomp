@@ -913,6 +913,9 @@ bool PS2Runtime::initialize(const char *title)
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
         // The window starts at the display aspect (PS2X_ASPECT), same height.
         InitWindow(static_cast<int>(HOST_WINDOW_HEIGHT * PS2Aspect::displayAspect() + 0.5f), HOST_WINDOW_HEIGHT, title);
+        // PS2X_FULLSCREEN=1 starts borderless fullscreen; F11 toggles it while playing.
+        if (const char *fullscreen = std::getenv("PS2X_FULLSCREEN"); fullscreen && std::atoi(fullscreen) != 0)
+            ToggleBorderlessWindowed();
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
@@ -2650,6 +2653,10 @@ void PS2Runtime::run()
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
 
+#if !defined(PLATFORM_VITA)
+        if (IsKeyPressed(KEY_F11))
+            ToggleBorderlessWindowed();
+#endif
         BeginDrawing();
         ClearBackground(BLACK);
         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));

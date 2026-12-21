@@ -501,46 +501,104 @@ namespace GSTexHash
         return compute(vram, state, hasClut ? clut : nullptr);
     }
 
+    namespace
+    {
+        std::vector<std::string> splitList(const std::string &text)
+        {
+            std::vector<std::string> parts;
+            std::string part;
+            for (const char c : text + ";")
+            {
+                if (c == ';')
+                {
+                    while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back())))
+                        part.pop_back();
+                    const size_t start = part.find_first_not_of(" \t");
+                    if (start != std::string::npos)
+                        parts.push_back(part.substr(start));
+                    part.clear();
+                }
+                else
+                {
+                    part += c;
+                }
+            }
+            return parts;
+        }
+
+        std::string lower(std::string text)
+        {
+            for (auto &c : text)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return text;
+        }
+
+        void scanReplacementDir(const std::string &dir, const std::vector<std::string> &skip,
+                                std::unordered_map<Name, std::string, NameHash> &found)
+        {
+            std::unordered_map<Name, std::string, NameHash> out;
+            std::error_code ec;
+            for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
+                 !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+            {
+                if (it->is_directory(ec))
+                {
+                    const std::string folder = lower(it->path().filename().string());
+                    for (const auto &name : skip)
+                        if (folder == name)
+                            it.disable_recursion_pending();
+                    continue;
+                }
+                if (!it->is_regular_file(ec))
+                    continue;
+                std::string ext = it->path().extension().string();
+                for (auto &c : ext)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (ext != ".png" && ext != ".dds")
+                    continue;
+                const std::string file = it->path().filename().string();
+                unsigned long long a = 0, b = 0;
+                unsigned int bits = 0;
+                char dot = 0;
+                Name name{};
+                if (std::sscanf(file.c_str(), "%llx-%llx-%x%c", &a, &b, &bits, &dot) == 4 && dot == '.')
+                {
+                    name.texHash = a;
+                    name.clutHash = b;
+                }
+                else if (std::sscanf(file.c_str(), "%llx-%x%c", &a, &bits, &dot) == 3 && dot == '.')
+                {
+                    name.texHash = a;
+                }
+                else
+                {
+                    continue;
+                }
+                name.bits = bits & ~(1u << 14); // PCSX2's RemoveUnusedBits: the old TCC bit
+                // Both forms of one texture: take the DDS, which loads faster.
+                auto existing = out.find(name);
+                if (existing == out.end())
+                    out.emplace(name, it->path().string());
+                else if (ext == ".dds")
+                    existing->second = it->path().string();
+            }
+            // A later folder in the list wins over an earlier one.
+            for (auto &entry : out)
+                found[entry.first] = std::move(entry.second);
+        }
+    }
+
+    // dir is one folder or a ';' list (later folders override earlier ones). Subfolders named in
+    // PS2X_TEX_REPLACE_SKIP (a ';' list, case-insensitive) are left out, e.g. an optional button-icon set.
     std::unordered_map<Name, std::string, NameHash> scanReplacements(const std::string &dir)
     {
+        std::vector<std::string> skip;
+        if (const char *value = std::getenv("PS2X_TEX_REPLACE_SKIP"))
+            for (const auto &name : splitList(value))
+                skip.push_back(lower(name));
         std::unordered_map<Name, std::string, NameHash> out;
-        std::error_code ec;
-        for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
-             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
-        {
-            if (!it->is_regular_file(ec))
-                continue;
-            std::string ext = it->path().extension().string();
-            for (auto &c : ext)
-                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (ext != ".png" && ext != ".dds")
-                continue;
-            const std::string file = it->path().filename().string();
-            unsigned long long a = 0, b = 0;
-            unsigned int bits = 0;
-            char dot = 0;
-            Name name{};
-            if (std::sscanf(file.c_str(), "%llx-%llx-%x%c", &a, &b, &bits, &dot) == 4 && dot == '.')
-            {
-                name.texHash = a;
-                name.clutHash = b;
-            }
-            else if (std::sscanf(file.c_str(), "%llx-%x%c", &a, &bits, &dot) == 3 && dot == '.')
-            {
-                name.texHash = a;
-            }
-            else
-            {
-                continue;
-            }
-            name.bits = bits & ~(1u << 14); // PCSX2's RemoveUnusedBits: the old TCC bit
-            // Both forms of one texture: take the DDS, which loads faster.
-            auto existing = out.find(name);
-            if (existing == out.end())
-                out.emplace(name, it->path().string());
-            else if (ext == ".dds")
-                existing->second = it->path().string();
-        }
+        for (const auto &folder : splitList(dir))
+            scanReplacementDir(folder, skip, out);
         return out;
     }
 

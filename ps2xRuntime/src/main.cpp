@@ -197,6 +197,9 @@ int main(int argc, char *argv[])
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
         // This hook is to prevent leak rlimgui deps to recompiler etc
         PS2DebugPanel debugPanel;
+        // PS2X_DEBUG_UI=0 hides the debugger overlay (the launcher does this unless asked for it).
+        const char *debugUi = std::getenv("PS2X_DEBUG_UI");
+        if (!debugUi || std::strcmp(debugUi, "0") != 0)
         runtime.setDebugUiCallbacks(
             [](PS2Runtime &rt, void *userData)
             {

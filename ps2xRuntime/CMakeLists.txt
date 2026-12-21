@@ -547,6 +547,23 @@ target_link_libraries(ps2EntryRunner
 add_executable(ps2xTexExtract tools/tex_extract.cpp)
 target_link_libraries(ps2xTexExtract PRIVATE ps2_runtime)
 
+# Settings window that starts ps2EntryRunner (resolution, texture packs, button icons, aspect, fullscreen).
+# It sits next to ps2EntryRunner and keeps its settings in launcher.ini there.
+if(TARGET rlImGui AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+    add_executable(ps2xLauncher WIN32
+        tools/launcher/launcher_main.cpp
+        tools/launcher/launcher_platform.cpp
+    )
+    target_link_libraries(ps2xLauncher PRIVATE rlImGui imgui raylib)
+    set_target_properties(ps2xLauncher PROPERTIES CXX_STANDARD 17)
+    if(MSVC)
+        target_link_options(ps2xLauncher PRIVATE "/ENTRY:mainCRTStartup")
+    endif()
+    if(WIN32)
+        target_link_libraries(ps2xLauncher PRIVATE ole32 shell32)
+    endif()
+endif()
+
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
