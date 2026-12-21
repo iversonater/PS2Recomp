@@ -525,9 +525,9 @@ target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
 
 # Optional GPU GS renderer: paraLLEl-GS (LGPL-3.0+, https://github.com/Arntzen-Software/parallel-gs),
 # chosen at run time with PS2X_GS_RENDERER=parallel. Point PS2X_PARALLEL_GS_DIR at a checkout with
-# its submodules.
+# its submodules and patches/parallel-gs-texture-replacement.patch applied (git apply, in the checkout).
 set(PS2X_PARALLEL_GS_DIR "" CACHE PATH "paraLLEl-GS source tree; empty builds without the GPU GS renderer")
-target_sources(ps2_runtime PRIVATE src/lib/gs/gs_parallel.cpp)
+target_sources(ps2_runtime PRIVATE src/lib/gs/gs_parallel.cpp src/lib/gs/gs_shadow_vram.cpp src/lib/gs/gs_texture_hash.cpp)
 if(PS2X_PARALLEL_GS_DIR)
     set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
     if(NOT CMAKE_MSVC_RUNTIME_LIBRARY)

@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_texture_hash.h"
 #include "runtime/gs/gs_parallel.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ThreadNaming.h"
@@ -1937,8 +1938,27 @@ void GSCpuBackend::Reset()
     ResetNow();
 }
 
+namespace
+{
+    // With the GPU renderer showing the frames, PS2X_GS_CPU_DRAW=0 stops drawing them here too. Uploads
+    // and CLUT loads still land in this copy of local memory, but anything the guest reads back of
+    // drawn pixels then comes out stale.
+    bool skipCpuDraw()
+    {
+        static const bool s_skip = []
+        {
+            const char *value = std::getenv("PS2X_GS_CPU_DRAW");
+            return GSParallel::enabled() && value && value[0] == '0';
+        }();
+        return s_skip;
+    }
+}
+
 void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
+    // Texture dumping still needs the draws, in stream order, to see what they sample.
+    if (skipCpuDraw() && !GSTexHash::dumpEnabled())
+        return;
     if (!m_async)
     {
         SubmitNow(batch);
@@ -2054,16 +2074,6 @@ uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32
 
 void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
-    // With the GPU renderer showing the frames, PS2X_GS_CPU_DRAW=0 stops drawing them here too. Uploads
-    // and CLUT loads still land in this copy of local memory, but anything the guest reads back of
-    // drawn pixels then comes out stale.
-    static const bool s_skipDraw = []
-    {
-        const char *value = std::getenv("PS2X_GS_CPU_DRAW");
-        return GSParallel::enabled() && value && value[0] == '0';
-    }();
-    if (s_skipDraw)
-        return;
     if (!m_async)
     {
         WriteVramNow(psm, base, bw, x, y, value);
@@ -2133,6 +2143,33 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || batch.vertexCount == 0u)
         return;
+    if (GSTexHash::dumpEnabled())
+    {
+        const auto &ctx = batch.state.context;
+        GSTexHash::noteFrameBuffer(ctx.frame.fbp, ctx.frame.fbw, ctx.frame.psm);
+        if (batch.state.prim.tme)
+        {
+            const auto &tex = ctx.tex0;
+            const bool indexed = isFourBitIndexedPsm(tex.psm) || isEightBitIndexedPsm(tex.psm);
+            // Expanded once per palette state rather than per primitive.
+            static uint64_t s_key = UINT64_MAX;
+            static std::array<uint32_t, 256> s_rgba{};
+            if (indexed)
+            {
+                const uint64_t key = (m_clutGeneration << 32) ^ (uint64_t(tex.csa) << 24) ^ (uint64_t(tex.cpsm) << 16) ^
+                                     (uint64_t(tex.csm) << 8) ^ uint64_t(tex.psm) ^ (uint64_t(batch.state.texa.ta0) << 40) ^
+                                     (uint64_t(batch.state.texa.ta1) << 48) ^ (uint64_t(batch.state.texa.aem) << 56);
+                if (key != s_key)
+                {
+                    ExpandClut(batch.state, s_rgba.data());
+                    s_key = key;
+                }
+            }
+            GSTexHash::onTexturedDraw(m_vram, batch.state, indexed ? s_rgba.data() : nullptr, m_clutGeneration);
+        }
+        if (skipCpuDraw())
+            return;
+    }
     if (gsStatsEnabled())
     {
         gsStats().prims[batch.state.prim.type & 7u].fetch_add(1u, std::memory_order_relaxed);
@@ -4154,6 +4191,7 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch, const RasterContext &
 void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    GSTexHash::noteVramWrite();
     // An upload starting only records where it goes; UploadImageNow decides whether the pending batch must
     // be drawn first. Copies within VRAM or back to the host read it now, so everything is drawn first.
     if (command.direction == 0u && deferTextureFlush())
@@ -4178,6 +4216,7 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
 void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    GSTexHash::noteVramWrite();
     // The batch in flight always finishes first (see TextureFlushNow). The pending one is drawn first only if
     // the upload writes a page it reads or writes; otherwise drawing it later reads the same bytes.
     WaitInFlightUnlocked();

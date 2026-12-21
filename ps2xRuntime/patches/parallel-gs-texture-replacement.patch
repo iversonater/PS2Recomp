@@ -1,0 +1,134 @@
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index ea00016..1fa7c21 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -1227,6 +1227,10 @@ void GSInterface::forget_in_render_pass_memoization()
+ 
+ void GSInterface::recycle_image_handle(Vulkan::ImageHandle image)
+ {
++	// Replacement images belong to the host's cache and must never be reused for decoded textures.
++	if (replacement_images.count(image.get()) != 0)
++		return;
++
+ 	// If we're debugging we don't want the confusion of aliased image handles.
+ 	// It screws with debug label names.
+ 	if (!debug_mode.feedback_render_target)
+@@ -1702,6 +1706,33 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		}
+ 
+ 		auto image = tracker.find_cached_texture(hasher.get());
++		if (!image && replacement_hook && desc.rect.levels == 1 && desc.samples == 1)
++		{
++			desc.hash = hasher.get();
++			bool pending = false;
++			image = replacement_hook->lookup_replacement(desc, ctx.tex0.bits, pending);
++			if (image)
++			{
++				replacement_images.insert(image.get());
++				if (long_term_cache_texture)
++				{
++					tracker.register_cached_texture(state_tracker.tex.page_rects, 1, csa_mask,
++					                                render_pass.clut_instance, hasher.get(), image);
++				}
++				else
++				{
++					tracker.register_short_term_cached_texture(state_tracker.tex.page_rects, 1, hasher.get());
++				}
++			}
++			else if (pending)
++			{
++				long_term_cache_texture = false;
++				render_pass.has_hazardous_short_term_texture_caching = true;
++			}
++		}
++
++		const bool is_replacement = image && replacement_images.count(image.get()) != 0;
++
+ 		if (!image)
+ 		{
+ 			TRACE("CACHE IMAGE", desc);
+@@ -1761,14 +1792,17 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 
+ 		TextureInfo info = {};
+ 		info.view = &image->get_view();
++		// A replacement covers the whole texture at its own resolution: address it in texels of the original.
++		const uint32_t view_width = is_replacement ? width : info.view->get_view_width();
++		const uint32_t view_height = is_replacement ? height : info.view->get_view_height();
+ 		info.info.sizes = vec4(float(width), float(height),
+-							   1.0f / float(info.view->get_view_width()),
+-							   1.0f / float(info.view->get_view_height()));
++							   1.0f / float(view_width),
++							   1.0f / float(view_height));
+ 
+ 		if (uint32_t(desc.clamp.desc.WMS) == CLAMPBits::CLAMP)
+ 		{
+ 			info.info.region.x = 0.0f;
+-			info.info.region.z = float(info.view->get_view_width()) - 1.0f;
++			info.info.region.z = float(view_width) - 1.0f;
+ 		}
+ 		else if (uint32_t(desc.clamp.desc.WMS) == CLAMPBits::REGION_CLAMP)
+ 		{
+@@ -1779,7 +1813,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::CLAMP)
+ 		{
+ 			info.info.region.y = 0.0f;
+-			info.info.region.w = float(info.view->get_view_height()) - 1.0f;
++			info.info.region.w = float(view_height) - 1.0f;
+ 		}
+ 		else if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::REGION_CLAMP)
+ 		{
+@@ -1787,8 +1821,8 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 			info.info.region.w = float(uint32_t(desc.clamp.desc.MAXV));
+ 		}
+ 
+-		info.info.bias.x = -float(desc.rect.x) * info.info.sizes.z;
+-		info.info.bias.y = -float(desc.rect.y) * info.info.sizes.w;
++		info.info.bias.x = is_replacement ? 0.0f : -float(desc.rect.x) * info.info.sizes.z;
++		info.info.bias.y = is_replacement ? 0.0f : -float(desc.rect.y) * info.info.sizes.w;
+ 
+ 		info.info.arrayed = int(desc.samples > 1);
+ 		info.info.flags = long_term_cache_texture ? TEX_INFO_LONG_TERM_REFERENCE : 0;
+diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
+index 9f05da8..f8d9f5f 100644
+--- a/gs/gs_interface.hpp
++++ b/gs/gs_interface.hpp
+@@ -14,6 +14,7 @@
+ #include <stddef.h>
+ #include <vector>
+ #include <type_traits>
++#include <unordered_set>
+ 
+ namespace ParallelGS
+ {
+@@ -248,9 +249,22 @@ public:
+ 	virtual bool on_label(uint64_t payload) = 0;
+ };
+ 
++// Lets the host substitute its own image for a texture decoded from VRAM (texture replacement).
++struct TextureReplacementHook
++{
++	virtual ~TextureReplacementHook() = default;
++	// Called when a single-level, non-super-sampled texture is about to be decoded from VRAM.
++	// raw_tex0 is TEX0 as written (desc has CBP cleared). Returns an image covering the whole (1 << TW) x (1 << TH) texture at any resolution, or null.
++	// Set pending when a replacement exists but is still loading: the texture is then cached only
++	// short-term, so it is looked up again soon.
++	virtual Vulkan::ImageHandle lookup_replacement(const TextureDescriptor &desc, uint64_t raw_tex0, bool &pending) = 0;
++};
++
+ class GSInterface final
+ {
+ public:
++	void set_texture_replacement_hook(TextureReplacementHook *hook) { replacement_hook = hook; }
++
+ 	GSInterface();
+ 	bool init(Vulkan::Device *device, const GSOptions &options);
+ 	void reset_context_state();
+@@ -310,6 +324,8 @@ private:
+ 	void sync_vram_host_page(uint32_t page_index);
+ 	void sync_shadow_page(uint32_t page_index);
+ 	void invalidate_texture_hash(Util::Hash hash, bool clut);
++	TextureReplacementHook *replacement_hook = nullptr;
++	std::unordered_set<const Vulkan::Image *> replacement_images;
+ 	void forget_in_render_pass_memoization();
+ 	void recycle_image_handle(Vulkan::ImageHandle image);
+ 	void flush_render_pass(FlushReason reason);

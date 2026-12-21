@@ -4,6 +4,8 @@
 #include "runtime/gs/gs_parallel.h"
 
 #include "runtime/ps2_memory.h"
+#include "runtime/gs/gs_texture_hash.h"
+#include "gs_shadow_vram.h"
 
 #if PS2X_HAS_PARALLEL_GS
 #include "context.hpp"
@@ -20,7 +22,10 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 #if PS2X_HAS_PARALLEL_GS
 
@@ -47,6 +52,133 @@ namespace
         DisplayRegs regs{};        // VSync
         uint64_t tick = 0;     // VSync
         uint64_t value = 0;    // Register
+    };
+
+    // Texture replacement: substitutes the user's PCSX2-named images for textures as paraLLEl-GS
+    // decodes them. Files load on a thread of their own; until one is ready the texture shows as usual.
+    class Replacer final : public TextureReplacementHook
+    {
+    public:
+        Replacer(Vulkan::Device &device, const GSShadowVram &vram, std::string dir)
+            : m_device(device), m_vram(vram)
+        {
+            m_files = GSTexHash::scanReplacements(dir);
+            std::fprintf(stderr, "[gs:replace] %zu replacement textures in %s\n", m_files.size(), dir.c_str());
+            m_thread = std::thread([this] { loadLoop(); });
+        }
+
+        ~Replacer() override
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_quit = true;
+            }
+            m_wake.notify_all();
+            if (m_thread.joinable())
+                m_thread.join();
+        }
+
+        Vulkan::ImageHandle lookup_replacement(const TextureDescriptor &desc, uint64_t rawTex0, bool &pending) override
+        {
+            const GSTexHash::Name name = GSTexHash::computeFromRegs(m_vram.data(), rawTex0, desc.texa.bits);
+            auto file = m_files.find(name);
+            if (file == m_files.end())
+                return {};
+            auto made = m_images.find(name);
+            if (made != m_images.end())
+                return made->second;
+
+            std::unique_lock<std::mutex> lock(m_mutex);
+            auto loaded = m_loaded.find(name);
+            if (loaded == m_loaded.end())
+            {
+                if (m_requested.insert(name).second)
+                {
+                    m_requests.push_back({name, file->second});
+                    m_wake.notify_one();
+                }
+                pending = true;
+                return {};
+            }
+            GSTexHash::LoadedTexture texture = std::move(loaded->second);
+            m_loaded.erase(loaded);
+            lock.unlock();
+
+            Vulkan::ImageHandle image = createImage(texture);
+            if (!image)
+                std::fprintf(stderr, "[gs:replace] could not use %s\n", file->second.c_str());
+            else if (++m_used <= 8u || (m_used % 100u) == 0u)
+                std::fprintf(stderr, "[gs:replace] %u replaced, latest %s (%ux%u)\n", m_used,
+                             file->second.c_str(), texture.width, texture.height);
+            m_images.emplace(name, image); // a failed one stays null, so it is not tried again
+            return image;
+        }
+
+    private:
+        struct Request
+        {
+            GSTexHash::Name name;
+            std::string path;
+        };
+
+        void loadLoop()
+        {
+            for (;;)
+            {
+                Request request;
+                {
+                    std::unique_lock<std::mutex> lock(m_mutex);
+                    m_wake.wait(lock, [&] { return m_quit || !m_requests.empty(); });
+                    if (m_quit)
+                        return;
+                    request = std::move(m_requests.front());
+                    m_requests.pop_front();
+                }
+                GSTexHash::LoadedTexture texture;
+                if (!GSTexHash::loadReplacement(request.path, texture))
+                    texture.width = 0; // marks a failure; createImage refuses it
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_loaded.emplace(request.name, std::move(texture));
+            }
+        }
+
+        Vulkan::ImageHandle createImage(const GSTexHash::LoadedTexture &texture)
+        {
+            if (texture.width == 0u || texture.height == 0u || texture.data.empty())
+                return {};
+            VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+            uint32_t rowLength = texture.width;
+            switch (texture.format)
+            {
+            case GSTexHash::LoadedTexture::Format::BC1: format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
+            case GSTexHash::LoadedTexture::Format::BC2: format = VK_FORMAT_BC2_UNORM_BLOCK; break;
+            case GSTexHash::LoadedTexture::Format::BC3: format = VK_FORMAT_BC3_UNORM_BLOCK; break;
+            case GSTexHash::LoadedTexture::Format::BC7: format = VK_FORMAT_BC7_UNORM_BLOCK; break;
+            default: break;
+            }
+            if (format != VK_FORMAT_R8G8B8A8_UNORM)
+                rowLength = (texture.width + 3u) & ~3u;
+            auto info = Vulkan::ImageCreateInfo::immutable_2d_image(texture.width, texture.height, format);
+            Vulkan::ImageInitialData initial = {texture.data.data(), rowLength, (texture.height + 3u) & ~3u};
+            if (format == VK_FORMAT_R8G8B8A8_UNORM)
+                initial.image_height = texture.height;
+            return m_device.create_image(info, &initial);
+        }
+
+        Vulkan::Device &m_device;
+        const GSShadowVram &m_vram;
+        std::unordered_map<GSTexHash::Name, std::string, GSTexHash::NameHash> m_files;
+        // Worker thread only.
+        std::unordered_map<GSTexHash::Name, Vulkan::ImageHandle, GSTexHash::NameHash> m_images;
+        unsigned m_used = 0;
+        // Shared with the loading thread.
+        std::mutex m_mutex;
+        std::condition_variable m_wake;
+        std::deque<Request> m_requests;
+        std::unordered_set<GSTexHash::Name, GSTexHash::NameHash> m_requested;
+        std::unordered_map<GSTexHash::Name, GSTexHash::LoadedTexture, GSTexHash::NameHash> m_loaded;
+        bool m_quit = false;
+        std::thread m_thread;
     };
 
     class Renderer
@@ -123,13 +255,26 @@ namespace
                 }
                 m_queueSpace.notify_all();
                 if (command.kind == Command::Kind::Gif)
-                    m_iface.gif_transfer(command.path - 1u, command.data.data(), command.data.size());
+                {
+                    if (m_replacer)
+                        m_shadow.process(command.path, command.data.data(), command.data.size(),
+                                         [&](const uint8_t *data, size_t size)
+                                         { m_iface.gif_transfer(command.path - 1u, data, size); });
+                    else
+                        m_iface.gif_transfer(command.path - 1u, command.data.data(), command.data.size());
+                }
                 else if (command.kind == Command::Kind::Register)
+                {
                     m_iface.write_register(static_cast<RegisterAddr>(command.path), command.value);
+                    if (m_replacer)
+                        m_shadow.writeRegister(command.path, command.value);
+                }
                 else
                     vsync(command.regs);
             }
+            m_iface.set_texture_replacement_hook(nullptr);
             m_device->wait_idle();
+            m_replacer.reset();
         }
 
         bool init()
@@ -149,6 +294,11 @@ namespace
                 return false;
             std::fprintf(stderr, "[gs:parallel] paraLLEl-GS ready on %s, SSAA x%u\n",
                          m_device->get_gpu_properties().deviceName, static_cast<uint32_t>(m_ssaa));
+            if (const char *dir = std::getenv("PS2X_TEX_REPLACE_DIR"); dir && *dir)
+            {
+                m_replacer = std::make_unique<Replacer>(*m_device, m_shadow, dir);
+                m_iface.set_texture_replacement_hook(m_replacer.get());
+            }
             return true;
         }
 
@@ -253,6 +403,8 @@ namespace
         std::unique_ptr<Vulkan::Context> m_context;
         std::unique_ptr<Vulkan::Device> m_device;
         GSInterface m_iface;
+        GSShadowVram m_shadow;
+        std::unique_ptr<Replacer> m_replacer;
         Vulkan::BufferHandle m_readback;
         uint32_t m_field = 0;
         VkFormat m_loggedFormat = VK_FORMAT_UNDEFINED;
