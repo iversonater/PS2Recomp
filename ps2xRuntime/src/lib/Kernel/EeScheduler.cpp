@@ -276,7 +276,16 @@ void EeScheduler::run()
 
         // Experimental: GS (INTC cause 0) handlers are only delivered when idle,
         // on a dispatcher thread, not on top of a running guest thread.
-        const bool frontIsGsIrq = !m_pendingInvocations.empty() &&
+        // GS handlers now run on top of the running thread, as on hardware. Alchemy sends each frame
+        // in ~30 GS packets, its FINISH handler kicking the next; holding the handler until the EE
+        // was idle cost ~0.7 ms a packet, so heavy scenes missed the 2-vblank frame and ran at 20 fps.
+        // PS2X_GS_IRQ_PREEMPT=0 restores idle-only delivery.
+        static const bool gsIrqPreempt = []
+        {
+            const char *v = std::getenv("PS2X_GS_IRQ_PREEMPT");
+            return !(v && v[0] == '0');
+        }();
+        const bool frontIsGsIrq = !gsIrqPreempt && !m_pendingInvocations.empty() &&
                                   m_pendingInvocations.front().kind == GuestInvocationKind::Interrupt &&
                                   getRegU32(&m_pendingInvocations.front().context, 4) == 0u;
         if (!m_pendingInvocations.empty() && running->invocations.empty() && !frontIsGsIrq)
