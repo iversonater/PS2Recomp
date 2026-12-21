@@ -1,6 +1,7 @@
 #include "gs_shadow_vram.h"
 
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/gs_texture_hash.h"
 
 #include <algorithm>
 #include <cstring>
@@ -164,6 +165,12 @@ void GSShadowVram::writeRegister(uint8_t reg, uint64_t value)
     case 0x51: m_trxpos = value; break;
     case 0x52: m_trxreg = value; break;
     case 0x53: startTransfer(static_cast<uint32_t>(value & 3u)); break;
+    case 0x4C: // FRAME_1, FRAME_2: textures read from a render target are not dumped
+    case 0x4D:
+        if (GSTexHash::dumpEnabled())
+            GSTexHash::noteFrameBuffer(static_cast<uint32_t>(value & 0x1FFu), static_cast<uint32_t>((value >> 16) & 0x3Fu),
+                                       static_cast<uint32_t>((value >> 24) & 0x3Fu));
+        break;
     default: break;
     }
 }

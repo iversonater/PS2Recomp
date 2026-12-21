@@ -542,6 +542,10 @@ target_link_libraries(ps2EntryRunner
     ps2_runtime
 )
 
+# Finds every texture in a game's Alchemy (.igb) data and writes them named the way PCSX2 dumps them.
+add_executable(ps2xTexExtract tools/tex_extract.cpp)
+target_link_libraries(ps2xTexExtract PRIVATE ps2_runtime)
+
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp

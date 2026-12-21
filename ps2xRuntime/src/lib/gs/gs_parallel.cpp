@@ -62,8 +62,11 @@ namespace
         Replacer(Vulkan::Device &device, const GSShadowVram &vram, std::string dir)
             : m_device(device), m_vram(vram)
         {
-            m_files = GSTexHash::scanReplacements(dir);
-            std::fprintf(stderr, "[gs:replace] %zu replacement textures in %s\n", m_files.size(), dir.c_str());
+            if (!dir.empty())
+            {
+                m_files = GSTexHash::scanReplacements(dir);
+                std::fprintf(stderr, "[gs:replace] %zu replacement textures in %s\n", m_files.size(), dir.c_str());
+            }
             m_thread = std::thread([this] { loadLoop(); });
         }
 
@@ -83,7 +86,11 @@ namespace
             const GSTexHash::Name name = GSTexHash::computeFromRegs(m_vram.data(), rawTex0, desc.texa.bits);
             auto file = m_files.find(name);
             if (file == m_files.end())
+            {
+                // Not replaced: dump it, if dumping (only on paraLLEl-GS's cache misses, so cheap).
+                GSTexHash::dumpFromRegs(m_vram.data(), rawTex0, desc.texa.bits);
                 return {};
+            }
             auto made = m_images.find(name);
             if (made != m_images.end())
                 return made->second;
@@ -294,9 +301,10 @@ namespace
                 return false;
             std::fprintf(stderr, "[gs:parallel] paraLLEl-GS ready on %s, SSAA x%u\n",
                          m_device->get_gpu_properties().deviceName, static_cast<uint32_t>(m_ssaa));
-            if (const char *dir = std::getenv("PS2X_TEX_REPLACE_DIR"); dir && *dir)
+            const char *dir = std::getenv("PS2X_TEX_REPLACE_DIR");
+            if ((dir && *dir) || GSTexHash::dumpEnabled())
             {
-                m_replacer = std::make_unique<Replacer>(*m_device, m_shadow, dir);
+                m_replacer = std::make_unique<Replacer>(*m_device, m_shadow, dir ? dir : "");
                 m_iface.set_texture_replacement_hook(m_replacer.get());
             }
             return true;

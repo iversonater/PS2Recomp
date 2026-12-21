@@ -42,6 +42,8 @@ namespace GSTexHash
     // The same from raw TEX0 and TEXA register values, with the palette read from local memory.
     Name computeFromRegs(const uint8_t *vram, uint64_t tex0, uint64_t texa);
 
+    // Dumps the texture TEX0/TEXA name (palette from local memory), if dumping is on and it is new.
+    void dumpFromRegs(const uint8_t *vram, uint64_t tex0, uint64_t texa);
     struct NameHash
     {
         size_t operator()(const Name &n) const

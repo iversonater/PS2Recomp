@@ -346,6 +346,9 @@ namespace GSTexHash
         return name;
     }
 
+    static void dumpNow(Dumper &dumpTo, const uint8_t *vram, const GSDrawState &state, const uint32_t *clut);
+    GSDrawState stateFromRegs(uint64_t tex0, uint64_t texa);
+
     void onTexturedDraw(const uint8_t *vram, const GSDrawState &state, const uint32_t *clut, uint64_t clutGeneration)
     {
         Dumper *d = dumper();
@@ -374,7 +377,34 @@ namespace GSTexHash
         const uint64_t texaKey = uint64_t(state.texa.ta0) | (uint64_t(state.texa.ta1) << 8) | (uint64_t(state.texa.aem) << 16);
         if (!seen.emplace(CacheKey{tex0Key, texaKey, isPalette(psm) ? clutGeneration : 0u}, true).second)
             return;
+        dumpNow(*d, vram, state, clut);
+    }
 
+    void dumpFromRegs(const uint8_t *vram, uint64_t tex0, uint64_t texa)
+    {
+        Dumper *d = dumper();
+        if (!d || !vram)
+            return;
+        const GSDrawState state = stateFromRegs(tex0, texa);
+        const GSTex0Reg &tex = state.context.tex0;
+        if (tex.psm != GS_PSM_CT32 && tex.psm != GS_PSM_CT24 && tex.psm != GS_PSM_CT16 && tex.psm != GS_PSM_CT16S &&
+            !isPalette(tex.psm))
+            return;
+        for (const auto &range : g_frames)
+            if (tex.tbp0 >= range.beginBlock && tex.tbp0 < range.endBlock)
+                return;
+        uint32_t clut[256];
+        const bool hasClut = readClut(vram, state, clut);
+        if (isPalette(tex.psm) && !hasClut)
+            return;
+        dumpNow(*d, vram, state, hasClut ? clut : nullptr);
+    }
+
+    static void dumpNow(Dumper &dumpTo, const uint8_t *vram, const GSDrawState &state, const uint32_t *clut)
+    {
+        Dumper *d = &dumpTo;
+        const GSTex0Reg &tex = state.context.tex0;
+        const uint8_t psm = tex.psm;
         const Name name = compute(vram, state, clut);
         if (!d->claim(name))
             return;
@@ -444,7 +474,7 @@ namespace GSTexHash
         return true;
     }
 
-    Name computeFromRegs(const uint8_t *vram, uint64_t tex0, uint64_t texa)
+    GSDrawState stateFromRegs(uint64_t tex0, uint64_t texa)
     {
         GSDrawState state{};
         GSTex0Reg &t = state.context.tex0;
@@ -460,6 +490,12 @@ namespace GSTexHash
         state.texa.ta0 = static_cast<uint8_t>(texa & 0xFFu);
         state.texa.aem = ((texa >> 15) & 1u) != 0u;
         state.texa.ta1 = static_cast<uint8_t>((texa >> 32) & 0xFFu);
+        return state;
+    }
+
+    Name computeFromRegs(const uint8_t *vram, uint64_t tex0, uint64_t texa)
+    {
+        const GSDrawState state = stateFromRegs(tex0, texa);
         uint32_t clut[256];
         const bool hasClut = readClut(vram, state, clut);
         return compute(vram, state, hasClut ? clut : nullptr);

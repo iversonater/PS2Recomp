@@ -1943,6 +1943,12 @@ namespace
     // With the GPU renderer showing the frames, PS2X_GS_CPU_DRAW=0 stops drawing them here too. Uploads
     // and CLUT loads still land in this copy of local memory, but anything the guest reads back of
     // drawn pixels then comes out stale.
+    // Texture dumping from this renderer's draws; with the GPU renderer, it dumps from its own.
+    bool cpuDump()
+    {
+        return GSTexHash::dumpEnabled() && !GSParallel::enabled();
+    }
+
     bool skipCpuDraw()
     {
         static const bool s_skip = []
@@ -1957,7 +1963,7 @@ namespace
 void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
     // Texture dumping still needs the draws, in stream order, to see what they sample.
-    if (skipCpuDraw() && !GSTexHash::dumpEnabled())
+    if (skipCpuDraw() && !cpuDump())
         return;
     if (!m_async)
     {
@@ -2143,7 +2149,7 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || batch.vertexCount == 0u)
         return;
-    if (GSTexHash::dumpEnabled())
+    if (cpuDump())
     {
         const auto &ctx = batch.state.context;
         GSTexHash::noteFrameBuffer(ctx.frame.fbp, ctx.frame.fbw, ctx.frame.psm);
