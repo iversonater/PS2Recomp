@@ -1,0 +1,254 @@
+paraLLEl-GS: 4x scanout from 16x (4x4) super-sampling.
+
+Apply after parallel-gs-texture-replacement.patch (git apply, in the paraLLEl-GS checkout), then
+rebuild the shader bank, since sample_circuit.frag changes. slangmosh is built from Granite/slangmosh:
+
+  cd gs
+  slangmosh --namespace ParallelGS shaders/slangmosh.json --output shaders/slangmosh.hpp \
+            --output-interface shaders/slangmosh_iface.hpp -O --strip
+
+With VSyncInfo::ultra_resolution_scanout set and sampling at 4x4, each of the 16 samples becomes
+its own output pixel (2560x1792 for a 640x448 mode) instead of being averaged down to 2x.
+
+diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
+index f8d9f5f..2efd96d 100644
+--- a/gs/gs_interface.hpp
++++ b/gs/gs_interface.hpp
+@@ -192,6 +192,9 @@ struct VSyncInfo
+ 	// Requires a minimum of 4x SSAA to work. 8x SSAA and 16x SSAA adds some super-sampling over the double resolution scanout.
+ 	// For best results, force_progressive must also be used.
+ 	bool high_resolution_scanout;
++	// With X16 super-sampling (a 4x4 sample grid), scan out at 4x instead of 2x: every sample
++	// becomes its own output pixel. Ignored unless high_resolution_scanout is in effect.
++	bool ultra_resolution_scanout = false;
+ 
+ 	// If using interlaced, defer any attempt to deinterlace and just return the raw output as-is with phase information.
+ 	// User is responsible for deinterlacing in whatever way is appropriate.
+diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
+index dbe032d..b851c8c 100644
+--- a/gs/gs_renderer.cpp
++++ b/gs/gs_renderer.cpp
+@@ -4128,7 +4128,7 @@ void GSRenderer::transfer_overlap_barrier()
+ 
+ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::Image &img, const DISPFBBits &dispfb,
+                                      const SamplingRect &rect, uint32_t super_samples,
+-                                     const Vulkan::Image *promoted)
++                                     uint32_t scanout_scale, const Vulkan::Image *promoted)
+ {
+ 	cmd.image_barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+ 	                  0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+@@ -4151,15 +4151,16 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
+ 	auto valid_extent = rect.valid_extent;
+ 	if (super_samples > 1)
+ 	{
+-		valid_extent.width *= 2;
+-		valid_extent.height *= 2;
++		valid_extent.width *= scanout_scale;
++		valid_extent.height *= scanout_scale;
+ 	}
+ 	cmd.set_scissor({{ 0, 0 }, valid_extent });
+ 
+-	cmd.set_specialization_constant_mask(0x7);
++	cmd.set_specialization_constant_mask(0xf);
+ 	cmd.set_specialization_constant(0, uint32_t(dispfb.PSM));
+ 	cmd.set_specialization_constant(1, vram_size - 1);
+ 	cmd.set_specialization_constant(2, super_samples);
++	cmd.set_specialization_constant(3, super_samples > 1 ? scanout_scale : 2u);
+ 
+ 	struct Registers
+ 	{
+@@ -4560,6 +4561,12 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 	uint32_t ALP = priv.pmode.ALP;
+ 	uint32_t SLBG = priv.pmode.SLBG;
+ 	VkOffset2D crtc_shift = { INT32_MAX, INT32_MAX };
++	// 2x normally; 4x when asked for and the super-sampling grid is 4x4.
++	const uint32_t scanout_scale = !high_resolution_scanout ? 1u :
++	                               (info.ultra_resolution_scanout && sampling_rate_x_log2 == 2 &&
++	                                sampling_rate_y_log2 == 2) ? 4u : 2u;
++	const int scanout_shift = scanout_scale == 4u ? 2 : (scanout_scale == 2u ? 1 : 0);
++
+ 	VkRect2D crtc_rects[2] = {};
+ 	bool skip_shift_x = false;
+ 	bool skip_shift_y = false;
+@@ -4643,13 +4650,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 		if (image_info.width && image_info.height)
+ 		{
+-			if (high_resolution_scanout)
+-			{
+-				image_info.width *= 2;
+-				image_info.height *= 2;
+-			}
++			image_info.width *= scanout_scale;
++			image_info.height *= scanout_scale;
+ 			circuit1 = device->create_image(image_info);
+-			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, promoted1);
++			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, scanout_scale, promoted1);
+ 			device->set_name(*circuit1, "Circuit1");
+ 		}
+ 
+@@ -4701,13 +4705,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 		if (image_info.width && image_info.height)
+ 		{
+-			if (high_resolution_scanout)
+-			{
+-				image_info.width *= 2;
+-				image_info.height *= 2;
+-			}
++			image_info.width *= scanout_scale;
++			image_info.height *= scanout_scale;
+ 			circuit2 = device->create_image(image_info);
+-			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, promoted2);
++			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, scanout_scale, promoted2);
+ 			device->set_name(*circuit2, "Circuit2");
+ 		}
+ 
+@@ -4763,11 +4764,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		uint32_t horiz_resolution1 = circuit2 ? circuit2->get_width() : 0;
+ 
+ 		// Need to do all the CRTC offset math in single sampled domain to avoid lots of confusing cases later.
+-		if (high_resolution_scanout)
+-		{
+-			horiz_resolution0 >>= 1;
+-			horiz_resolution1 >>= 1;
+-		}
++		horiz_resolution0 >>= scanout_shift;
++		horiz_resolution1 >>= scanout_shift;
+ 
+ 		uint32_t magh1 = priv.display1.MAGH + 1;
+ 		uint32_t magh2 = priv.display2.MAGH + 1;
+@@ -4811,11 +4809,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		auto effective_mode_width = mode_width;
+ 		auto effective_mode_height = mode_height;
+ 
+-		if (high_resolution_scanout)
+-		{
+-			effective_mode_width *= 2;
+-			effective_mode_height *= 2;
+-		}
++		effective_mode_width *= scanout_scale;
++		effective_mode_height *= scanout_scale;
+ 
+ 		bool is_raw_circuit1 =
+ 				circuit1 && !circuit2 && MMOD == PMODEBits::MMOD_ALPHA_ALP && ALP == 0xff &&
+@@ -4837,8 +4832,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 			                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+ 			                  info.dst_stage, info.dst_access);
+ 
+-			result.internal_width = result.image->get_width() >> int(high_resolution_scanout);
+-			result.internal_height = result.image->get_height() >> int(high_resolution_scanout);
++			result.internal_width = result.image->get_width() >> scanout_shift;
++			result.internal_height = result.image->get_height() >> scanout_shift;
+ 			result.double_strike = double_strike;
+ 
+ 			flush_submit(0);
+@@ -4848,13 +4843,13 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 	result.internal_width = mode_width;
+ 	result.internal_height = mode_height;
+-	image_info.width = mode_width << int(high_resolution_scanout);
+-	image_info.height = mode_height << int(high_resolution_scanout);
++	image_info.width = mode_width << scanout_shift;
++	image_info.height = mode_height << scanout_shift;
+ 
+ 	if (field_aware_rendering)
+ 	{
+ 		// Avoid a one line flicker due to field rendering.
+-		image_info.height--;
++		image_info.height -= scanout_scale / 2;
+ 	}
+ 
+ 	auto merged = device->create_image(image_info);
+@@ -4920,13 +4915,14 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 			if (high_resolution_scanout)
+ 			{
+-				vp.x *= 2.0f;
+-				vp.y *= 2.0f;
+-				vp.width *= 2.0f;
+-				vp.height *= 2.0f;
++				const float s = float(scanout_scale);
++				vp.x *= s;
++				vp.y *= s;
++				vp.width *= s;
++				vp.height *= s;
+ 
+ 				if (field_aware_rendering && !info.phase)
+-					vp.y -= 1.0f;
++					vp.y -= s * 0.5f;
+ 			}
+ 
+ 			cmd.set_viewport(vp);
+@@ -4953,13 +4949,14 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 			if (high_resolution_scanout)
+ 			{
+-				vp.x *= 2.0f;
+-				vp.y *= 2.0f;
+-				vp.width *= 2.0f;
+-				vp.height *= 2.0f;
++				const float s = float(scanout_scale);
++				vp.x *= s;
++				vp.y *= s;
++				vp.width *= s;
++				vp.height *= s;
+ 
+ 				if (field_aware_rendering && !info.phase)
+-					vp.y -= 1.0f;
++					vp.y -= s * 0.5f;
+ 			}
+ 
+ 			cmd.set_viewport(vp);
+diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
+index d9acc50..b7c714b 100644
+--- a/gs/gs_renderer.hpp
++++ b/gs/gs_renderer.hpp
+@@ -498,7 +498,7 @@ private:
+ 
+ 	void sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::Image &img,
+ 	                         const DISPFBBits &dispfb, const SamplingRect &rect, uint32_t super_samples,
+-	                         const Vulkan::Image *promoted);
++	                         uint32_t scanout_scale, const Vulkan::Image *promoted);
+ 
+ 	static SamplingRect compute_circuit_rect(const PrivRegisterState &priv, uint32_t phase,
+ 	                                         const DISPLAYBits &display, bool force_progressive,
+diff --git a/gs/shaders/sample_circuit.frag b/gs/shaders/sample_circuit.frag
+index f8acb20..efc9217 100644
+--- a/gs/shaders/sample_circuit.frag
++++ b/gs/shaders/sample_circuit.frag
+@@ -40,6 +40,8 @@ layout(push_constant) uniform Registers
+ layout(constant_id = 0) const int PSM = 0;
+ layout(constant_id = 1) const uint VRAM_MASK = 4 * 1024 * 1024 - 1;
+ layout(constant_id = 2) const uint SUPER_SAMPLES = 1;
++// Output pixels per single-sampled pixel when super-sampling: 2, or 4 for a 4x4 (X16) grid.
++layout(constant_id = 3) const uint SCANOUT_SCALE = 2;
+ 
+ const bool is_tex_16bit = PSM == PSMCT16 || PSM == PSMCT16S || PSM == PSMZ16 || PSM == PSMZ16S;
+ 
+@@ -100,7 +102,7 @@ void main()
+     uvec2 super_sampled_coord = uvec2(gl_FragCoord.xy);
+     uvec2 single_sampled_coord;
+     if (SUPER_SAMPLES >= 4)
+-        single_sampled_coord = super_sampled_coord >> 1;
++        single_sampled_coord = super_sampled_coord >> (SCANOUT_SCALE == 4u ? 2u : 1u);
+     else
+         single_sampled_coord = super_sampled_coord;
+ 
+@@ -123,7 +125,15 @@ void main()
+     }
+     else if (SUPER_SAMPLES >= 4)
+     {
+-        if (super_sample_is_valid(addr))
++        if (SCANOUT_SCALE == 4u && SUPER_SAMPLES == 16u && super_sample_is_valid(addr))
++        {
++            // One sample per output pixel. Sample i sits at x = bit1 + 2*bit3, y = bit0 + 2*bit2
++            // of the 4x4 grid (compute_sample_points).
++            uvec2 f = super_sampled_coord & 3u;
++            uint i = (f.y & 1u) | ((f.x & 1u) << 1u) | ((f.y >> 1u) << 2u) | ((f.x >> 1u) << 3u);
++            FragColor = sample_vram(addr, BASE_SSAA_LAYER + i);
++        }
++        else if (super_sample_is_valid(addr))
+         {
+             uint quad_offset;
+ 

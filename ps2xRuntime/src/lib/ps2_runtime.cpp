@@ -514,12 +514,21 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     if (GSParallel::enabled())
     {
         static std::vector<uint8_t> s_gpuFrame;
+        static uint64_t s_gpuSerial = 0u;
         uint32_t gpuWidth = 0u, gpuHeight = 0u;
-        uint64_t serial = 0u;
-        if (GSParallel::latestFrame(s_gpuFrame, gpuWidth, gpuHeight, serial) && gpuWidth != 0u && gpuHeight != 0u)
+        const uint64_t lastSerial = s_gpuSerial;
+        if (GSParallel::latestFrame(s_gpuFrame, gpuWidth, gpuHeight, s_gpuSerial) && gpuWidth != 0u && gpuHeight != 0u)
         {
             if (gpuWidth > static_cast<uint32_t>(FB_WIDTH) || gpuHeight > static_cast<uint32_t>(FB_HEIGHT))
             {
+                if (s_gpuSerial == lastSerial && s_hasUploadedFrame &&
+                    static_cast<uint32_t>(tex.width) == gpuWidth && static_cast<uint32_t>(tex.height) == gpuHeight)
+                {
+                    // No new frame since the last refresh: the texture already holds it.
+                    outWidth = s_lastWidth;
+                    outHeight = s_lastHeight;
+                    return;
+                }
                 // Above-native scanout (super-sampling): give the window texture the frame's own size and
                 // let the GPU filter it down to the window.
                 if (static_cast<uint32_t>(tex.width) != gpuWidth || static_cast<uint32_t>(tex.height) != gpuHeight)
@@ -2772,7 +2781,13 @@ void main()
         gameThread.join();
     }
 
+        // The frame is opaque: draw it with blending off, so its alpha (the GS's own) never matters and
+        // the renderer need not rewrite it per pixel.
+        rlDrawRenderBatchActive();
+        rlDisableColorBlend();
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
+        rlDrawRenderBatchActive();
+        rlEnableColorBlend();
     {
         m_debugUiShutdownCallback(*this, m_debugUiUserData);
         m_debugUiInitialized = false;

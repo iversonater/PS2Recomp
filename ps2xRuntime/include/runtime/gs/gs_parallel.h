@@ -27,7 +27,8 @@ namespace GSParallel
     void vsync(const GSRegisters &regs, uint64_t tick);
 
     // Latest scanned-out frame as RGBA8 rows, top first. False until the first one.
-    // `serial` changes with every new frame.
+    // `serial` changes with every new frame. Pass back the serial last returned: `rgba` is only replaced
+    // (by swapping buffers, not copying) when a newer frame exists, and keeps its contents otherwise.
     bool latestFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, uint64_t &serial);
 
     void shutdown();

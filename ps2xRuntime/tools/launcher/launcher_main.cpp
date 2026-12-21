@@ -1,7 +1,7 @@
 // ps2xLauncher: picks the port's settings and starts ps2EntryRunner with them.
 //
 // Settings are kept in launcher.ini next to the launcher and passed to the game as environment variables:
-// resolution (PS2X_GS_SSAA), HD texture pack and button icons (PS2X_TEX_REPLACE_DIR / _SKIP), aspect ratio
+// resolution (PS2X_GS_SSAA, PS2X_GS_SCANOUT), HD texture pack and button icons (PS2X_TEX_REPLACE_DIR / _SKIP), aspect ratio
 // (PS2X_ASPECT, PS2X_ASPECT_MENUS) and fullscreen (PS2X_FULLSCREEN), plus any extra variables typed in.
 
 #include "launcher_platform.h"
@@ -45,8 +45,11 @@ namespace
     // paraLLEl-GS supersampling: 4 samples and up also doubles the output (high-resolution scanout);
     // the higher counts only smooth edges further. Sizes are this game's 640x448 picture.
     const char *kResolutions[] = {"Original - 640 x 448", "Original, smoothed - 640 x 448", "2x - 1280 x 896",
-                                  "2x, smoother - 1280 x 896", "2x, smoothest - 1280 x 896"};
-    const char *kResolutionValues[] = {"1", "2", "4", "8", "16"};
+                                  "2x, smoother - 1280 x 896", "2x, smoothest - 1280 x 896",
+                                  "4x - 2560 x 1792"};
+    const char *kResolutionValues[] = {"1", "2", "4", "8", "16", "16"};
+    // 4x renders the same 16 samples as "2x, smoothest" but shows each one as its own pixel.
+    const char *kScanoutValues[] = {"2", "2", "2", "2", "2", "4"};
     const char *kAspects[] = {"4:3 (original)", "16:9 (widescreen)", "21:9 (ultrawide)", "32:9 (super ultrawide)"};
     const char *kAspectValues[] = {"4:3", "16:9", "64:27", "32:9"};
 
@@ -119,7 +122,7 @@ namespace
             const bool on = value == "1" || value == "true";
             if (key == "game") s.gameFile = value;
             else if (key == "runner") s.runner = value;
-            else if (key == "resolution") s.resolution = std::clamp(std::atoi(value.c_str()), 0, 4);
+            else if (key == "resolution") s.resolution = std::clamp(std::atoi(value.c_str()), 0, 5);
             else if (key == "hd_textures") s.hdTextures = on;
             else if (key == "xbox_buttons") s.xboxButtons = on;
             else if (key == "custom_textures") s.customTextureDir = value;
@@ -169,6 +172,7 @@ namespace
             {"PS2X_GS_RENDERER", "parallel"},
             {"PS2X_GS_CPU_DRAW", "0"},
             {"PS2X_GS_SSAA", kResolutionValues[s.resolution]},
+            {"PS2X_GS_SCANOUT", kScanoutValues[s.resolution]},
             {"PS2X_ASPECT", kAspectValues[s.aspect]},
             {"PS2X_ASPECT_MENUS", s.stretchMenus ? "stretch" : "4:3"},
             {"PS2X_FULLSCREEN", s.fullscreen ? "1" : "0"},

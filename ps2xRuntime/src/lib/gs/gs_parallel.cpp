@@ -234,7 +234,10 @@ namespace
             std::lock_guard<std::mutex> lock(m_frameMutex);
             if (m_frameSerial == 0)
                 return false;
-            rgba = m_frame;
+            // Hand over by swapping: the caller's old buffer becomes the next frame's storage. A 4x frame
+            // is 18 MB, and copying it here on every display refresh held up the renderer.
+            if (m_frameSerial != serial)
+                rgba.swap(m_frame);
             width = m_frameWidth;
             height = m_frameHeight;
             serial = m_frameSerial;
@@ -362,6 +365,14 @@ namespace
             info.force_progressive = true;
             info.anti_blur = true;
             info.high_resolution_scanout = static_cast<uint32_t>(m_ssaa) >= static_cast<uint32_t>(SuperSampling::X4);
+            // PS2X_GS_SCANOUT=4 with PS2X_GS_SSAA=16: every sample of the 4x4 grid becomes a pixel, a
+            // true 4x image (2560x1792) instead of 16 samples averaged down to 2x.
+            static const bool s_scanout4x = []
+            {
+                const char *v = std::getenv("PS2X_GS_SCANOUT");
+                return v && std::atoi(v) == 4;
+            }();
+            info.ultra_resolution_scanout = s_scanout4x && m_ssaa == SuperSampling::X16;
 
             m_iface.flush();
             const ScanoutResult result = m_iface.vsync(info);
@@ -400,14 +411,15 @@ namespace
                 m_loggedFormat = format;
                 std::fprintf(stderr, "[gs:parallel] scanout %ux%u format %d\n", width, height, static_cast<int>(format));
             }
+            // Fill a back buffer outside the lock, then publish it by swapping.
+            m_backFrame.assign(pixels, pixels + bytes);
+            if (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB)
+                for (size_t i = 0; i < m_backFrame.size(); i += 4u)
+                    std::swap(m_backFrame[i], m_backFrame[i + 2u]);
+            // Alpha is left as the GS wrote it: the window draws the frame with blending off.
             {
                 std::lock_guard<std::mutex> lock(m_frameMutex);
-                m_frame.assign(pixels, pixels + bytes);
-                if (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB)
-                    for (size_t i = 0; i < m_frame.size(); i += 4u)
-                        std::swap(m_frame[i], m_frame[i + 2u]);
-                for (size_t i = 3; i < m_frame.size(); i += 4u)
-                    m_frame[i] = 0xFFu; // the window shows it opaque
+                m_frame.swap(m_backFrame);
                 m_frameWidth = width;
                 m_frameHeight = height;
                 ++m_frameSerial;
@@ -451,6 +463,7 @@ namespace
         const char *value = std::getenv("PS2X_GS_SSAA");
         const int factor = value ? std::atoi(value) : 1;
         switch (factor)
+        std::vector<uint8_t> m_backFrame;
         {
         case 2: return SuperSampling::X2;
         case 4: return SuperSampling::X4;
