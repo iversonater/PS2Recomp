@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <fstream>
 #include <algorithm>
+#include "rlgl.h"
 #include <array>
 #include <cstring>
 #include <limits>
@@ -2578,6 +2579,75 @@ void PS2Runtime::run()
     Texture2D frameTex = LoadTextureFromImage(blank);
     UnloadImage(blank);
 
+    // Present filter: the frame (at most 1280x896) is scaled ~2-3x to fill the window. Plain bilinear
+    // makes that soft; the default is Catmull-Rom bicubic plus contrast-adaptive sharpening.
+    // PS2X_PRESENT_FILTER=bilinear restores plain bilinear; PS2X_PRESENT_SHARPNESS=0..1 (default 0.5).
+    Shader presentShader{};
+    int presentTexSizeLoc = -1;
+    bool usePresentShader = false;
+#if !defined(PLATFORM_VITA)
+    {
+        const char *filter = std::getenv("PS2X_PRESENT_FILTER");
+        if (!filter || std::strcmp(filter, "bilinear") != 0)
+        {
+            static const char *kSharpFs = R"(#version 330
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec2 texSize;
+uniform float sharpness;
+out vec4 finalColor;
+vec3 tap(vec2 p) { return texture(texture0, p).rgb; }
+void main()
+{
+    // Catmull-Rom in 9 bilinear taps.
+    vec2 sp = fragTexCoord * texSize;
+    vec2 tc = floor(sp - 0.5) + 0.5;
+    vec2 f = sp - tc;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 t0 = (tc - 1.0) / texSize;
+    vec2 t3 = (tc + 2.0) / texSize;
+    vec2 t12 = (tc + w2 / w12) / texSize;
+    vec3 c = tap(vec2(t0.x, t0.y)) * (w0.x * w0.y) + tap(vec2(t12.x, t0.y)) * (w12.x * w0.y) + tap(vec2(t3.x, t0.y)) * (w3.x * w0.y)
+           + tap(vec2(t0.x, t12.y)) * (w0.x * w12.y) + tap(vec2(t12.x, t12.y)) * (w12.x * w12.y) + tap(vec2(t3.x, t12.y)) * (w3.x * w12.y)
+           + tap(vec2(t0.x, t3.y)) * (w0.x * w3.y) + tap(vec2(t12.x, t3.y)) * (w12.x * w3.y) + tap(vec2(t3.x, t3.y)) * (w3.x * w3.y);
+    // Contrast-adaptive sharpening against the four neighbours one source texel away.
+    vec2 px = 1.0 / texSize;
+    vec3 n = tap(fragTexCoord + vec2(0.0, -px.y));
+    vec3 s = tap(fragTexCoord + vec2(0.0, px.y));
+    vec3 e = tap(fragTexCoord + vec2(px.x, 0.0));
+    vec3 w = tap(fragTexCoord + vec2(-px.x, 0.0));
+    vec3 m = tap(fragTexCoord);
+    vec3 mn = min(m, min(min(n, s), min(e, w)));
+    vec3 mx = max(m, max(max(n, s), max(e, w)));
+    c = clamp(c, mn, mx); // no bicubic ringing
+    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+    vec3 k = -amp / mix(8.0, 5.0, clamp(sharpness, 0.0, 1.0));
+    vec3 o = (c + (n + s + e + w) * k) / (1.0 + 4.0 * k);
+    finalColor = vec4(clamp(o, 0.0, 1.0), 1.0) * vec4(fragColor.rgb, 1.0);
+}
+)";
+            presentShader = LoadShaderFromMemory(nullptr, kSharpFs);
+            if (presentShader.id != 0 && presentShader.id != rlGetShaderIdDefault())
+            {
+                presentTexSizeLoc = GetShaderLocation(presentShader, "texSize");
+                float sharpness = 0.5f;
+                if (const char *v = std::getenv("PS2X_PRESENT_SHARPNESS"))
+                    sharpness = std::clamp(static_cast<float>(std::atof(v)), 0.0f, 1.0f);
+                SetShaderValue(presentShader, GetShaderLocation(presentShader, "sharpness"), &sharpness, SHADER_UNIFORM_FLOAT);
+                usePresentShader = true;
+                std::fprintf(stderr, "[present] sharp bicubic filter, sharpness %.2f\n", sharpness);
+            }
+            else
+                std::fprintf(stderr, "[present] sharp filter failed to compile; using bilinear\n");
+        }
+    }
+#endif
+
     std::atomic<bool> gameThreadFinished{false};
 
     // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
@@ -2673,7 +2743,15 @@ void PS2Runtime::run()
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
+        if (usePresentShader)
+        {
+            const float texSize[2] = {static_cast<float>(frameTex.width), static_cast<float>(frameTex.height)};
+            SetShaderValue(presentShader, presentTexSizeLoc, texSize, SHADER_UNIFORM_VEC2);
+            BeginShaderMode(presentShader);
+        }
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        if (usePresentShader)
+            EndShaderMode();
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
