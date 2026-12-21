@@ -1,3 +1,4 @@
+#include <chrono>
 #include "Common.h"
 #include "Pad.h"
 
@@ -330,6 +331,39 @@ namespace ps2_stubs
                 {
                     applyGamepadState(state);
                     applyKeyboardState(state, portState.analogMode);
+                }
+
+                // Keep every press visible for at least PS2X_PAD_MIN_PRESS_MS (default 70 ms). Games read
+                // input once per game frame; when a frame takes three vblanks (50 ms) a quick tap could
+                // start and end between two reads and be lost. 0 turns this off.
+                static const int64_t minPressNs = []
+                {
+                    const char *v = std::getenv("PS2X_PAD_MIN_PRESS_MS");
+                    const long ms = v ? std::strtol(v, nullptr, 10) : 70;
+                    return static_cast<int64_t>(ms > 0 ? ms : 0) * 1000000;
+                }();
+                if (minPressNs > 0 && port >= 0 && port < 2)
+                {
+                    static int64_t pressStart[2][16] = {};
+                    const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+                    for (int bit = 0; bit < 16; ++bit)
+                    {
+                        const uint16_t mask = static_cast<uint16_t>(1u << bit);
+                        const bool down = (state.buttons & mask) == 0u; // active low
+                        int64_t &start = pressStart[port][bit];
+                        if (down)
+                        {
+                            if (start == 0)
+                                start = now;
+                        }
+                        else if (start != 0)
+                        {
+                            if (now - start < minPressNs)
+                                state.buttons = static_cast<uint16_t>(state.buttons & ~mask); // still held
+                            else
+                                start = 0;
+                        }
+                    }
                 }
             }
 

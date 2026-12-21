@@ -212,7 +212,15 @@ namespace
             const size_t bytes = command.data.size() + 64u;
             std::unique_lock<std::mutex> lock(m_queueMutex);
             // Bounded: the producer waits rather than letting the GPU fall arbitrarily far behind.
-            m_queueSpace.wait(lock, [&] { return m_quit || m_failed || m_queuedBytes + bytes <= kMaxQueuedBytes; });
+            // Frames, too: a byte limit alone let the renderer fall up to a second behind the game
+            // (64 MB is dozens of frames), so the screen showed old frames and input felt late.
+            const bool isVsync = command.kind == Command::Kind::VSync;
+            m_queueSpace.wait(lock, [&]
+                              { return m_quit || m_failed ||
+                                       (m_queuedBytes + bytes <= kMaxQueuedBytes &&
+                                        (!isVsync || m_pendingVsyncs < kMaxFramesAhead)); });
+            if (isVsync && !m_quit && !m_failed)
+                ++m_pendingVsyncs;
             if (m_quit || m_failed)
                 return;
             m_queuedBytes += bytes;
@@ -235,6 +243,7 @@ namespace
 
     private:
         static constexpr size_t kMaxQueuedBytes = 64u << 20;
+        static constexpr uint32_t kMaxFramesAhead = 2u; // vblanks queued but not yet rendered
 
         void run()
         {
@@ -277,7 +286,14 @@ namespace
                         m_shadow.writeRegister(command.path, command.value);
                 }
                 else
+                {
                     vsync(command.regs);
+                    {
+                        std::lock_guard<std::mutex> lock(m_queueMutex);
+                        --m_pendingVsyncs;
+                    }
+                    m_queueSpace.notify_all();
+                }
             }
             m_iface.set_texture_replacement_hook(nullptr);
             m_device->wait_idle();
@@ -405,6 +421,7 @@ namespace
         std::condition_variable m_queueReady, m_queueSpace;
         std::deque<Command> m_queue;
         size_t m_queuedBytes = 0;
+        uint32_t m_pendingVsyncs = 0;
         bool m_quit = false;
         bool m_failed = false;
 
