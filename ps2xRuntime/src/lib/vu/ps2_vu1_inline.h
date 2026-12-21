@@ -499,12 +499,19 @@ struct VU1CompiledAccess
     static constexpr int kBudget = VU1Interpreter::kPairBudget;
     static constexpr int kFallback = VU1Interpreter::kCompiledFallback;
     static constexpr int kRedispatch = -1; // the pc left the chunk
-    static constexpr uint32_t kChunkBytes = VU1Interpreter::kCompiledChunkBytes;
-
-    // Registry key of a chunk of a decoded code image (also computed by the generator).
-    static uint64_t chunkKey(const uint8_t *code, const Pair *pairs, uint32_t chunkIndex);
+    static constexpr uint32_t kChunkPairs = VU1Interpreter::kCompiledChunkPairs;
+    static constexpr uint32_t kCompiledCodeSize = VU1Interpreter::kMaxDecodedPairs * 8u;
 
     static uint32_t pc(const VU1Interpreter &vu) { return vu.m_state.pc; }
+    // Region pair index loaded at the current pc (-1 if none). Generated code is addressed by it:
+    // compiled code goes on to the next region pair only if that is what is loaded at the next pc.
+    static PS2_FORCE_INLINE int32_t regionPair(const VU1Interpreter &vu)
+    {
+        const uint32_t pc = vu.m_state.pc;
+        return (pc & 7u) == 0u ? vu.m_pairRegion[pc >> 3] : -1;
+    }
+    // The same after a pair ran in compiled code: its pc is pair-aligned (nextPc, branch targets).
+    static PS2_FORCE_INLINE int32_t nextRegionPair(const VU1Interpreter &vu) { return vu.m_pairRegion[vu.m_state.pc >> 3]; }
 
     // For the generator: the decoded pairs (flag liveness included) the interpreter uses for an image.
     static std::vector<Pair> decodeImage(const uint8_t *code, uint32_t codeSize);
@@ -526,7 +533,7 @@ struct VU1CompiledAccess
         return vu.m_cycle >= budgetEnd || vu.m_stopRequested;
     }
     // Flag liveness depends on the code around a chunk, so it comes from the decode cache, not the generator.
-    static PS2_FORCE_INLINE void flagsLive(VU1Interpreter &vu, uint32_t pairIndex) { vu.m_flagsLive = vu.m_decodedCodeCache[pairIndex].flagsLive; }
+    static PS2_FORCE_INLINE void flagsLive(VU1Interpreter &vu) { vu.m_flagsLive = vu.m_decodedCodeCache[vu.m_state.pc >> 3].flagsLive; }
     // Conservative operand-pending tests; stall() then computes the exact ready cycle.
     static PS2_FORCE_INLINE bool vfBusy(const VU1Interpreter &vu, uint32_t reg) { return vu.m_vfRegReady[reg] > vu.m_cycle; }
     static PS2_FORCE_INLINE bool viBusy(const VU1Interpreter &vu, uint32_t reg) { return vu.m_viReady[reg] > vu.m_cycle; }
@@ -593,9 +600,10 @@ struct VU1CompiledAccess
     static PS2_FORCE_INLINE void advancePc(VU1Interpreter &vu, uint32_t codeSize) { vu.advancePc(codeSize); }
     static PS2_FORCE_INLINE void vi0(VU1Interpreter &vu) { vu.m_state.vi[0] = 0; }
     // advancePc for a pair at a known pc: the fallthrough pc is a constant, a pending branch is rare.
-    static PS2_FORCE_INLINE void nextPc(VU1Interpreter &vu, uint32_t next)
+    // The pc after this pair (compiled code runs only from a full 16 KiB VU1 code image).
+    static PS2_FORCE_INLINE void nextPc(VU1Interpreter &vu)
     {
-        vu.m_state.pc = next;
+        vu.m_state.pc = (vu.m_state.pc + 8u) & (kCompiledCodeSize - 1u);
         if (vu.m_state.branchPending)
             takeBranch(vu);
     }

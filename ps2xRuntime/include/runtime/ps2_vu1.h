@@ -70,15 +70,18 @@ public:
     VU1State &state() { return m_state; }
     const VU1State &state() const { return m_state; }
 
-    // Recompiled microcode (see VU1CompiledAccess in src/lib/vu/ps2_vu1_inline.h), per 512-byte chunk
-    // of VU1 code memory: runs from the current pc while it stays in the chunk and returns -1 (pc left
-    // the chunk), 1 (program ended), 2 (cycle budget used up) or 3 (let the interpreter continue).
-    // Looked up by chunk index and VU1CompiledAccess::chunkKey (the chunk's bytes and flag liveness),
-    // so it matches whatever else is loaded around the chunk.
+    // Recompiled microcode (see VU1CompiledAccess in src/lib/vu/ps2_vu1_inline.h). Games copy their
+    // microcode into VU1 memory from a region of the executable, to whatever address is free. The
+    // generator compiles that region in chunks of 64 pairs, addressed by pair index in the region;
+    // when the code cache is rebuilt, each loaded pair is matched by content to a region pair
+    // (m_pairRegion). A chunk runs from the current pc while the next pair loaded is the next region
+    // pair in the chunk, and returns -1 (pc left it), 1 (program ended), 2 (cycle budget used up) or
+    // 3 (let the interpreter continue).
     using CompiledChunk = int (*)(VU1Interpreter &vu, uint64_t budgetEnd, uint8_t *vuData, uint32_t dataSize,
                                   GS &gs, PS2Memory *memory);
-    static constexpr uint32_t kCompiledChunkBytes = 0x200u;
-    static void registerCompiledChunk(uint32_t chunkIndex, uint64_t key, CompiledChunk chunk);
+    static constexpr uint32_t kCompiledChunkPairs = 64u;
+    static void registerCompiledRegion(const uint8_t *bytes, uint32_t size);
+    static void registerCompiledChunk(uint32_t chunkIndex, CompiledChunk chunk);
     static uint64_t hashCode(const uint8_t *code, uint32_t codeSize);
 
 private:
@@ -205,9 +208,8 @@ private:
     bool m_cachedCodeReadsFlags = true;
     bool m_flagsLive = true;
     DecodedInstructionPair m_uncachedDecoded{};
-    static constexpr uint32_t kCompiledChunkCount = 0x4000u / kCompiledChunkBytes;
-    std::array<CompiledChunk, kCompiledChunkCount> m_compiledChunks{}; // for the cached code, where registered
-    bool m_hasCompiledChunks = false;
+    std::array<int32_t, kMaxDecodedPairs> m_pairRegion{}; // region pair index loaded at each pair, or -1
+    bool m_hasCompiledChunks = false;                      // any pair of the cached code has a compiled chunk
     uint64_t m_cachedCodeHash = 0; // only while PS2X_VU1_CODE_DUMP is set
 
     std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
@@ -254,10 +256,10 @@ private:
     const DecodedInstructionPair &getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
     void computeFlagLiveness(uint32_t pairCount);
-    static CompiledChunk findCompiledChunk(uint32_t chunkIndex, uint64_t key);
+    void matchCompiledRegion(const uint8_t *vuCode, uint32_t pairCount);
     int runCompiled(uint64_t budgetEnd, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory);
     static bool codeDumpEnabled();
-    static void dumpCodeImage(const uint8_t *code, uint32_t codeSize, uint64_t hash, uint32_t chunkIndex);
+    static void dumpCodeImage(const uint8_t *code, uint32_t codeSize, uint64_t hash, uint32_t pc);
 
     void execUpper(uint32_t instr);
     bool execUpperFast(uint32_t instr);

@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <ps2_log.h>
 #if defined(_MSC_VER)
@@ -1622,16 +1623,32 @@ void VU1Interpreter::computeFlagLiveness(uint32_t pairCount)
 
 namespace
 {
-    struct CompiledChunkEntry
+    // The region of the executable that the game copies its microcode from, its compiled chunks, and
+    // an index from each 4-pair window of the region to the pairs where it starts.
+    constexpr uint32_t kWindowPairs = 4u;
+    constexpr size_t kMaxWindowStarts = 16u;
+    struct CompiledRegion
     {
-        uint64_t key;
-        uint32_t index;
-        VU1Interpreter::CompiledChunk chunk;
+        const uint8_t *bytes = nullptr;
+        uint32_t pairs = 0;
+        std::vector<VU1Interpreter::CompiledChunk> chunks;
+        std::unordered_map<uint64_t, std::vector<uint32_t>> windows;
+        std::once_flag indexed;
     };
-    std::vector<CompiledChunkEntry> &compiledChunks()
+    CompiledRegion &compiledRegion()
     {
-        static std::vector<CompiledChunkEntry> chunks;
-        return chunks;
+        static CompiledRegion region;
+        return region;
+    }
+    uint64_t windowKey(const uint8_t *pairs)
+    {
+        return VU1Interpreter::hashCode(pairs, kWindowPairs * 8u);
+    }
+    uint64_t pairBits(const uint8_t *code, uint32_t pairIndex)
+    {
+        uint64_t bits;
+        std::memcpy(&bits, code + pairIndex * 8u, sizeof(bits));
+        return bits;
     }
     bool compiledProgramsEnabled()
     {
@@ -1645,18 +1662,22 @@ namespace
     }
 }
 
-void VU1Interpreter::registerCompiledChunk(uint32_t chunkIndex, uint64_t key, CompiledChunk chunk)
+void VU1Interpreter::registerCompiledRegion(const uint8_t *bytes, uint32_t size)
 {
-    compiledChunks().push_back({key, chunkIndex, chunk});
+    CompiledRegion &region = compiledRegion();
+    region.bytes = bytes;
+    region.pairs = size / 8u;
+    const size_t chunkCount = (region.pairs + kCompiledChunkPairs - 1u) / kCompiledChunkPairs;
+    if (region.chunks.size() < chunkCount)
+        region.chunks.resize(chunkCount);
 }
 
-uint64_t VU1CompiledAccess::chunkKey(const uint8_t *code, const Pair *pairs, uint32_t chunkIndex)
+void VU1Interpreter::registerCompiledChunk(uint32_t chunkIndex, CompiledChunk chunk)
 {
-    // The chunk's bytes. Flag liveness, the one decoded field that depends on other chunks, is
-    // read from the decode cache at run time, so it is not part of the key.
-    (void)pairs;
-    const uint32_t base = chunkIndex * VU1Interpreter::kCompiledChunkBytes;
-    return VU1Interpreter::hashCode(code + base, VU1Interpreter::kCompiledChunkBytes);
+    CompiledRegion &region = compiledRegion();
+    if (region.chunks.size() <= chunkIndex)
+        region.chunks.resize(chunkIndex + 1u);
+    region.chunks[chunkIndex] = chunk;
 }
 
 uint64_t VU1Interpreter::hashCode(const uint8_t *code, uint32_t codeSize)
@@ -1667,14 +1688,60 @@ uint64_t VU1Interpreter::hashCode(const uint8_t *code, uint32_t codeSize)
     return hash;
 }
 
-VU1Interpreter::CompiledChunk VU1Interpreter::findCompiledChunk(uint32_t chunkIndex, uint64_t key)
+// Matches the loaded code to the region by content: from each pair, the longest run of pairs equal
+// to a run of region pairs that starts with the same 4-pair window. Pairs in a matched run get their
+// region pair index when its chunk was compiled.
+void VU1Interpreter::matchCompiledRegion(const uint8_t *vuCode, uint32_t pairCount)
 {
-    if (!compiledProgramsEnabled())
-        return nullptr;
-    for (const CompiledChunkEntry &entry : compiledChunks())
-        if (entry.key == key && entry.index == chunkIndex)
-            return entry.chunk;
-    return nullptr;
+    m_pairRegion.fill(-1);
+    m_hasCompiledChunks = false;
+    CompiledRegion &region = compiledRegion();
+    // Compiled code assumes a full 16 KiB code image (VU1CompiledAccess::nextPc).
+    if (m_unit != Unit::VU1 || pairCount != kMaxDecodedPairs || !region.bytes || !compiledProgramsEnabled())
+        return;
+    std::call_once(region.indexed, [&region]
+    {
+        for (uint32_t start = 0; start + kWindowPairs <= region.pairs; ++start)
+        {
+            std::vector<uint32_t> &starts = region.windows[windowKey(region.bytes + start * 8u)];
+            if (starts.size() < kMaxWindowStarts)
+                starts.push_back(start);
+        }
+    });
+    for (uint32_t pair = 0; pair + kWindowPairs <= pairCount;)
+    {
+        uint32_t bestStart = 0, bestLength = 0;
+        const auto found = region.windows.find(windowKey(vuCode + pair * 8u));
+        if (found != region.windows.end())
+        {
+            for (const uint32_t start : found->second)
+            {
+                uint32_t length = 0;
+                while (pair + length < pairCount && start + length < region.pairs &&
+                       pairBits(vuCode, pair + length) == pairBits(region.bytes, start + length))
+                    ++length;
+                if (length > bestLength)
+                {
+                    bestLength = length;
+                    bestStart = start;
+                }
+            }
+        }
+        if (bestLength < kWindowPairs) // no match (or a hash collision)
+        {
+            ++pair;
+            continue;
+        }
+        for (uint32_t k = 0; k < bestLength; ++k)
+        {
+            if (region.chunks[(bestStart + k) / kCompiledChunkPairs])
+            {
+                m_pairRegion[pair + k] = static_cast<int32_t>(bestStart + k);
+                m_hasCompiledChunks = true;
+            }
+        }
+        pair += bestLength;
+    }
 }
 
 // Runs compiled chunks from the current pc until the program ends, the budget runs out, or the pc
@@ -1683,23 +1750,23 @@ int VU1Interpreter::runCompiled(uint64_t budgetEnd, uint8_t *vuData, uint32_t da
 {
     if (!VU1CompiledAccess::constantRegsIntact(*this))
         return kCompiledFallback;
+    const std::vector<CompiledChunk> &chunks = compiledRegion().chunks;
     for (;;)
     {
-        const uint32_t pc = m_state.pc;
-        if ((pc & 7u) != 0u || pc >= m_cachedCodeSize)
+        if (m_state.pc >= m_cachedCodeSize)
             return kCompiledFallback;
-        const CompiledChunk chunk = m_compiledChunks[pc / kCompiledChunkBytes];
-        if (!chunk)
+        const int32_t regionPair = VU1CompiledAccess::regionPair(*this);
+        if (regionPair < 0)
             return kCompiledFallback;
-        const int result = chunk(*this, budgetEnd, vuData, dataSize, gs, memory);
+        const int result = chunks[regionPair / kCompiledChunkPairs](*this, budgetEnd, vuData, dataSize, gs, memory);
         if (result != VU1CompiledAccess::kRedispatch)
             return result;
     }
 }
 
-// PS2X_VU1_CODE_DUMP=<dir>: the input for the microcode recompiler. When the interpreter runs a
-// chunk of VU1 code that has no compiled chunk, the code image goes to <dir>/vu1code_<hash>.bin
-// (16 KiB, once per image) and "<hash> <chunk>" to <dir>/vu1chunks.txt (once per pair).
+// PS2X_VU1_CODE_DUMP=<dir>: finds microcode the recompiler does not cover. When the interpreter runs
+// a pair with no compiled code, the code image goes to <dir>/vu1code_<hash>.bin (16 KiB, once per
+// image) and "<hash> <pc>" to <dir>/vu1uncovered.txt (once per image and 512 bytes of code).
 bool VU1Interpreter::codeDumpEnabled()
 {
     static const bool enabled = []
@@ -1710,16 +1777,16 @@ bool VU1Interpreter::codeDumpEnabled()
     return enabled;
 }
 
-void VU1Interpreter::dumpCodeImage(const uint8_t *code, uint32_t codeSize, uint64_t hash, uint32_t chunkIndex)
+void VU1Interpreter::dumpCodeImage(const uint8_t *code, uint32_t codeSize, uint64_t hash, uint32_t pc)
 {
     static const char *dir = std::getenv("PS2X_VU1_CODE_DUMP");
     static std::mutex mutex;
     static std::vector<uint64_t> images;
-    static std::vector<std::pair<uint64_t, uint32_t>> chunks;
+    static std::vector<std::pair<uint64_t, uint32_t>> seen;
     std::lock_guard<std::mutex> lock(mutex);
-    if (std::find(chunks.begin(), chunks.end(), std::make_pair(hash, chunkIndex)) != chunks.end())
+    if (std::find(seen.begin(), seen.end(), std::make_pair(hash, pc / 0x200u)) != seen.end())
         return;
-    chunks.emplace_back(hash, chunkIndex);
+    seen.emplace_back(hash, pc / 0x200u);
     char path[1024];
     if (std::find(images.begin(), images.end(), hash) == images.end())
     {
@@ -1731,10 +1798,10 @@ void VU1Interpreter::dumpCodeImage(const uint8_t *code, uint32_t codeSize, uint6
             std::fclose(file);
         }
     }
-    std::snprintf(path, sizeof(path), "%s/vu1chunks.txt", dir);
+    std::snprintf(path, sizeof(path), "%s/vu1uncovered.txt", dir);
     if (FILE *file = std::fopen(path, "a"))
     {
-        std::fprintf(file, "%016llx %u\n", static_cast<unsigned long long>(hash), chunkIndex);
+        std::fprintf(file, "%016llx %x\n", static_cast<unsigned long long>(hash), pc);
         std::fclose(file);
     }
 }
@@ -1766,16 +1833,7 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
     }
     m_cachedCodeReadsFlags = readsFlags;
     computeFlagLiveness(pairCount);
-    m_compiledChunks.fill(nullptr);
-    m_hasCompiledChunks = false;
-    if (m_unit == Unit::VU1 && codeSize == kCompiledChunkCount * kCompiledChunkBytes)
-    {
-        for (uint32_t c = 0; c < kCompiledChunkCount; ++c)
-        {
-            m_compiledChunks[c] = findCompiledChunk(c, VU1CompiledAccess::chunkKey(vuCode, m_decodedCodeCache.data(), c));
-            m_hasCompiledChunks |= m_compiledChunks[c] != nullptr;
-        }
-    }
+    matchCompiledRegion(vuCode, pairCount);
     m_cachedCodeHash = codeDumpEnabled() ? hashCode(vuCode, codeSize) : 0u;
 
     m_cachedVuCode = vuCode;
@@ -1886,12 +1944,13 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const uint32_t cachedPairs = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
     // Later cycles commit in advanceOneCycle, right after the cycle count moves.
     commitReadyPipelines();
-    // Compiled chunks run where registered; the interpreter runs the rest and hands back to compiled
-    // code when the pc enters another chunk that has some. Both switch only between pairs.
+    // Compiled chunks run where the loaded code matched them; the interpreter runs the rest and hands
+    // back to compiled code at the next pair that has some. Both switch only between pairs.
     const bool useCompiled = cacheTracked && m_hasCompiledChunks && codeSize == m_cachedCodeSize;
     const bool dumping = cacheTracked && codeDumpEnabled();
     bool tryCompiled = useCompiled;
-    uint32_t interpretedChunk = ~0u;
+    bool interpretOne = false; // compiled code just handed this pc back
+    uint32_t dumpedBlock = ~0u;
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
         if (tryCompiled)
@@ -1905,26 +1964,22 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             }
             if (result == kPairBudget)
                 break;
-            // Interpret from here; try compiled code again once the pc reaches another chunk.
-            interpretedChunk = m_state.pc / kCompiledChunkBytes;
+            // Interpret this pair; try compiled code again from the next one.
+            interpretOne = true;
             continue;
         }
         if (m_state.pc + 8u > codeSize)
             break;
-        if (useCompiled || dumping)
+        if (useCompiled && !interpretOne && VU1CompiledAccess::regionPair(*this) >= 0)
         {
-            const uint32_t chunkIndex = m_state.pc / kCompiledChunkBytes;
-            if (chunkIndex != interpretedChunk)
-            {
-                interpretedChunk = chunkIndex;
-                if (useCompiled && (m_state.pc & 7u) == 0u && chunkIndex < kCompiledChunkCount && m_compiledChunks[chunkIndex])
-                {
-                    tryCompiled = true;
-                    continue;
-                }
-                if (dumping)
-                    dumpCodeImage(vuCode, codeSize, m_cachedCodeHash, chunkIndex);
-            }
+            tryCompiled = true;
+            continue;
+        }
+        interpretOne = false;
+        if (dumping && m_state.pc / 0x200u != dumpedBlock && VU1CompiledAccess::regionPair(*this) < 0)
+        {
+            dumpedBlock = m_state.pc / 0x200u;
+            dumpCodeImage(vuCode, codeSize, m_cachedCodeHash, m_state.pc);
         }
 
         // The code cannot change while VU1 runs, so a tracked cache stays valid for the whole run.
