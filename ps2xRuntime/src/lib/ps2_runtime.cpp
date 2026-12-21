@@ -516,17 +516,35 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         uint64_t serial = 0u;
         if (GSParallel::latestFrame(s_gpuFrame, gpuWidth, gpuHeight, serial) && gpuWidth != 0u && gpuHeight != 0u)
         {
-            // The window texture is FB_WIDTH x FB_HEIGHT; a super-sampled scanout is point-sampled down.
-            const uint32_t step = std::max<uint32_t>((gpuWidth + FB_WIDTH - 1u) / FB_WIDTH,
-                                                     (gpuHeight + FB_HEIGHT - 1u) / FB_HEIGHT);
-            width = gpuWidth / step;
-            height = gpuHeight / step;
-            s_scratch.resize(static_cast<size_t>(width) * height * 4u);
-            for (uint32_t y = 0; y < height; ++y)
-                for (uint32_t x = 0; x < width; ++x)
-                    std::memcpy(&s_scratch[(static_cast<size_t>(y) * width + x) * 4u],
-                                &s_gpuFrame[(static_cast<size_t>(y) * step * gpuWidth + static_cast<size_t>(x) * step) * 4u], 4u);
+            if (gpuWidth > static_cast<uint32_t>(FB_WIDTH) || gpuHeight > static_cast<uint32_t>(FB_HEIGHT))
+            {
+                // Above-native scanout (super-sampling): give the window texture the frame's own size and
+                // let the GPU filter it down to the window.
+                if (static_cast<uint32_t>(tex.width) != gpuWidth || static_cast<uint32_t>(tex.height) != gpuHeight)
+                {
+                    UnloadTexture(tex);
+                    Image sized = GenImageColor(static_cast<int>(gpuWidth), static_cast<int>(gpuHeight), BLANK);
+                    tex = LoadTextureFromImage(sized);
+                    UnloadImage(sized);
+                    SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+                }
+                UpdateTexture(tex, s_gpuFrame.data());
+                outWidth = s_lastWidth = gpuWidth;
+                outHeight = s_lastHeight = gpuHeight;
+                s_hasUploadedFrame = true;
+                return;
+            }
+            width = gpuWidth;
+            height = gpuHeight;
+            s_scratch = s_gpuFrame;
         }
+    }
+    if (tex.width != FB_WIDTH || tex.height != FB_HEIGHT)
+    {
+        UnloadTexture(tex);
+        Image sized = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
+        tex = LoadTextureFromImage(sized);
+        UnloadImage(sized);
     }
 
     if (s_perfLog && needsLatch && !s_scratch.empty() && width != 0u && height != 0u)
