@@ -192,7 +192,11 @@ namespace
             dirs += dir;
         };
         if (s.hdTextures)
+        {
             add(bundledTextures(s.gameFile, "hd"));
+            // HD letters for messages the pack does not have (text_glyphs.txt/.png, made from the pack).
+            add(bundledTextures(s.gameFile, "text_hd"));
+        }
         add(s.customTextureDir);
         if (s.xboxButtons)
             add(bundledTextures(s.gameFile, kButtonFolderName));

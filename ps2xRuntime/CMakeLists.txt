@@ -530,7 +530,8 @@ target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
 # patches/parallel-gs-4x-scanout.patch and patches/parallel-gs-hd-sprites.patch applied (git apply, in the
 # checkout; the 4x patch says how to rebuild the shaders afterwards).
 set(PS2X_PARALLEL_GS_DIR "" CACHE PATH "paraLLEl-GS source tree; empty builds without the GPU GS renderer")
-target_sources(ps2_runtime PRIVATE src/lib/gs/gs_parallel.cpp src/lib/gs/gs_shadow_vram.cpp src/lib/gs/gs_texture_hash.cpp)
+target_sources(ps2_runtime PRIVATE src/lib/gs/gs_parallel.cpp src/lib/gs/gs_shadow_vram.cpp src/lib/gs/gs_texture_hash.cpp
+                                     src/lib/gs/gs_text_glyphs.cpp)
 if(PS2X_PARALLEL_GS_DIR)
     set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
     if(NOT CMAKE_MSVC_RUNTIME_LIBRARY)

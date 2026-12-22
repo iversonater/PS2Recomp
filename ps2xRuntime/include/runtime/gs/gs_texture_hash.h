@@ -44,6 +44,10 @@ namespace GSTexHash
 
     // Dumps the texture TEX0/TEXA name (palette from local memory), if dumping is on and it is new.
     void dumpFromRegs(const uint8_t *vram, uint64_t tex0, uint64_t texa);
+    // Decodes the texture TEX0/TEXA names to RGBA (the same pixels a dump writes). False for formats the
+    // dumper does not handle or a palette that cannot be read.
+    bool decodeFromRegs(const uint8_t *vram, uint64_t tex0, uint64_t texa, std::vector<uint32_t> &rgba,
+                        uint32_t &width, uint32_t &height);
     struct NameHash
     {
         size_t operator()(const Name &n) const

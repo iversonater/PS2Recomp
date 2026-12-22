@@ -4,6 +4,7 @@
 #include "runtime/gs/gs_parallel.h"
 
 #include "runtime/ps2_memory.h"
+#include "runtime/gs/gs_text_glyphs.h"
 #include "runtime/gs/gs_texture_hash.h"
 #include "gs_shadow_vram.h"
 
@@ -66,6 +67,7 @@ namespace
             {
                 m_files = GSTexHash::scanReplacements(dir);
                 std::fprintf(stderr, "[gs:replace] %zu replacement textures in %s\n", m_files.size(), dir.c_str());
+                m_text.load(dir);
             }
             m_thread = std::thread([this] { loadLoop(); });
         }
@@ -85,7 +87,10 @@ namespace
         {
             const GSTexHash::Name name = GSTexHash::computeFromRegs(m_vram.data(), rawTex0, desc.texa.bits);
             auto file = m_files.find(name);
-            if (file == m_files.end())
+            static const std::string kComposed = "(HD text built by letter)";
+            const bool composed = file == m_files.end() && m_text.loaded() && queueText(name, rawTex0, desc);
+            const std::string &source = file != m_files.end() ? file->second : kComposed;
+            if (file == m_files.end() && !composed)
             {
                 // Not replaced: dump it, if dumping (only on paraLLEl-GS's cache misses, so cheap).
                 GSTexHash::dumpFromRegs(m_vram.data(), rawTex0, desc.texa.bits);
@@ -101,7 +106,7 @@ namespace
             {
                 if (m_requested.insert(name).second)
                 {
-                    m_requests.push_back({name, file->second});
+                    m_requests.push_back({name, file->second, {}, 0u, 0u});
                     m_wake.notify_one();
                 }
                 pending = true;
@@ -113,10 +118,10 @@ namespace
 
             Vulkan::ImageHandle image = createImage(texture);
             if (!image)
-                std::fprintf(stderr, "[gs:replace] could not use %s\n", file->second.c_str());
+                std::fprintf(stderr, "[gs:replace] could not use %s\n", source.c_str());
             else if (++m_used <= 8u || (m_used % 100u) == 0u)
                 std::fprintf(stderr, "[gs:replace] %u replaced, latest %s (%ux%u)\n", m_used,
-                             file->second.c_str(), texture.width, texture.height);
+                             source.c_str(), texture.width, texture.height);
             m_images.emplace(name, image); // a failed one stays null, so it is not tried again
             return image;
         }
@@ -126,7 +131,32 @@ namespace
         {
             GSTexHash::Name name;
             std::string path;
+            std::vector<uint32_t> rgba; // set for a message to build by letter (no path)
+            uint32_t width, height;
         };
+
+        // A message texture the pack does not name: queue it to be built from HD letters. True when it is
+        // (or already was) queued; the caller then waits for it like for a file.
+        bool queueText(const GSTexHash::Name &name, uint64_t rawTex0, const TextureDescriptor &desc)
+        {
+            if (m_textQueued.count(name) != 0u)
+                return true;
+            if (!m_textTried.insert(name).second)
+                return false;
+            Request request{name, {}, {}, 0u, 0u};
+            if (!GSTexHash::decodeFromRegs(m_vram.data(), rawTex0, desc.texa.bits, request.rgba, request.width,
+                                           request.height) ||
+                !m_text.handles(name, request.width, request.height))
+                return false;
+            m_textQueued.insert(name);
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_requested.insert(name).second)
+            {
+                m_requests.push_back(std::move(request));
+                m_wake.notify_one();
+            }
+            return true;
+        }
 
         void loadLoop()
         {
@@ -142,7 +172,17 @@ namespace
                     m_requests.pop_front();
                 }
                 GSTexHash::LoadedTexture texture;
-                if (!GSTexHash::loadReplacement(request.path, texture))
+                if (!request.rgba.empty())
+                {
+                    uint32_t unknown = 0;
+                    if (!m_text.compose(request.rgba, request.width, request.height, texture, unknown))
+                        texture.width = 0;
+                    else if (unknown != 0u)
+                        std::fprintf(stderr, "[text-glyphs] %u letters not in the table in %llx-%llx-%08x\n", unknown,
+                                     static_cast<unsigned long long>(request.name.texHash),
+                                     static_cast<unsigned long long>(request.name.clutHash), request.name.bits);
+                }
+                else if (!GSTexHash::loadReplacement(request.path, texture))
                     texture.width = 0; // marks a failure; createImage refuses it
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_loaded.emplace(request.name, std::move(texture));
@@ -175,6 +215,9 @@ namespace
         Vulkan::Device &m_device;
         const GSShadowVram &m_vram;
         std::unordered_map<GSTexHash::Name, std::string, GSTexHash::NameHash> m_files;
+        GSTextGlyphs m_text; // read-only once loaded
+        // Worker thread only: messages tried for, and queued for, building by letter.
+        std::unordered_set<GSTexHash::Name, GSTexHash::NameHash> m_textTried, m_textQueued;
         // Worker thread only.
         std::unordered_map<GSTexHash::Name, Vulkan::ImageHandle, GSTexHash::NameHash> m_images;
         unsigned m_used = 0;

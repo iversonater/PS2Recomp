@@ -431,6 +431,33 @@ namespace GSTexHash
             }
         d->push(std::move(job));
     }
+
+    bool decodeFromRegs(const uint8_t *vram, uint64_t tex0, uint64_t texa, std::vector<uint32_t> &rgba,
+                        uint32_t &width, uint32_t &height)
+    {
+        if (!vram)
+            return false;
+        const GSDrawState state = stateFromRegs(tex0, texa);
+        const GSTex0Reg &tex = state.context.tex0;
+        const uint8_t psm = tex.psm;
+        if (psm != GS_PSM_CT32 && psm != GS_PSM_CT24 && psm != GS_PSM_CT16 && psm != GS_PSM_CT16S && !isPalette(psm))
+            return false;
+        uint32_t clut[256];
+        const bool hasClut = readClut(vram, state, clut);
+        if (isPalette(psm) && !hasClut)
+            return false;
+        width = 1u << std::min<uint32_t>(tex.tw, 10u);
+        height = 1u << std::min<uint32_t>(tex.th, 10u);
+        rgba.resize(size_t(width) * height);
+        auto *mem = const_cast<uint8_t *>(vram);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                const uint32_t texel = readTexel(mem, psm, tex.tbp0, tex.tbw, x, y);
+                rgba[size_t(y) * width + x] = isPalette(psm) ? clut[texel & 0xFFu] : expandDirect(psm, texel, state.texa);
+            }
+        return true;
+    }
 }
 
 namespace GSTexHash
