@@ -495,6 +495,7 @@ namespace
 
         std::mutex m_frameMutex;
         std::vector<uint8_t> m_frame;
+        std::vector<uint8_t> m_backFrame;
         uint32_t m_frameWidth = 0, m_frameHeight = 0;
         uint64_t m_frameSerial = 0;
     };
@@ -510,7 +511,6 @@ namespace
         const char *value = std::getenv("PS2X_GS_SSAA");
         const int factor = value ? std::atoi(value) : 1;
         switch (factor)
-        std::vector<uint8_t> m_backFrame;
         {
         case 2: return SuperSampling::X2;
         case 4: return SuperSampling::X4;
