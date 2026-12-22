@@ -1243,6 +1243,11 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
     {
         normalized.mcRoot = normalized.elfDirectory / "mc0";
     }
+    // PS2X_MEMCARD_DIR moves the memory cards: slot 1 is <dir>\mc0, slot 2 <dir>\mc1 (set by the launcher).
+    if (const char *memcards = std::getenv("PS2X_MEMCARD_DIR"); memcards && *memcards)
+    {
+        normalized.mcRoot = normalizeAbsolutePath(std::filesystem::path(memcards) / "mc0");
+    }
 
     runtimeIoPaths() = normalized;
 }

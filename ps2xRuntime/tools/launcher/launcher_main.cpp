@@ -34,6 +34,7 @@ namespace
         bool hdTextures = true;
         bool xboxButtons = true;
         std::string customTextureDir; // optional extra replacement folder (Advanced)
+        std::string memoryCardDir;    // holds mc0 (slot 1) and mc1 (slot 2); empty = the game's folder
         int aspect = 0; // index into kAspects
         bool stretchMenus = false;
         bool fullscreen = false;
@@ -126,6 +127,7 @@ namespace
             else if (key == "hd_textures") s.hdTextures = on;
             else if (key == "xbox_buttons") s.xboxButtons = on;
             else if (key == "custom_textures") s.customTextureDir = value;
+            else if (key == "memory_cards") s.memoryCardDir = value;
             else if (key == "aspect") s.aspect = std::clamp(std::atoi(value.c_str()), 0, 3);
             else if (key == "stretch_menus") s.stretchMenus = on;
             else if (key == "fullscreen") s.fullscreen = on;
@@ -153,6 +155,7 @@ namespace
             << "hd_textures=" << s.hdTextures << "\n"
             << "xbox_buttons=" << s.xboxButtons << "\n"
             << "custom_textures=" << s.customTextureDir << "\n"
+            << "memory_cards=" << s.memoryCardDir << "\n"
             << "aspect=" << s.aspect << "\n"
             << "stretch_menus=" << s.stretchMenus << "\n"
             << "fullscreen=" << s.fullscreen << "\n"
@@ -202,6 +205,7 @@ namespace
             add(bundledTextures(s.gameFile, kButtonFolderName));
         env.push_back({"PS2X_TEX_REPLACE_DIR", dirs});
         env.push_back({"PS2X_TEX_REPLACE_SKIP", s.xboxButtons ? "" : kButtonFolderName});
+        env.push_back({"PS2X_MEMCARD_DIR", s.memoryCardDir});
 
         std::istringstream extra(s.extraEnv);
         std::string line;
@@ -415,6 +419,19 @@ int main(int argc, char *argv[])
         ImGui::Checkbox("Fullscreen", &settings.fullscreen);
         ImGui::SameLine();
         ImGui::TextDisabled("(F11 switches while playing)");
+
+        heading("Memory cards");
+        ImGui::TextUnformatted("Save folder (leave empty for the default)");
+        pathRow("memcards", settings.memoryCardDir, true, "Choose a folder for memory cards");
+        {
+            const std::string folder = !settings.memoryCardDir.empty() ? settings.memoryCardDir
+                                       : settings.gameFile.empty()    ? std::string()
+                                                                      : utf8Of(pathOf(settings.gameFile).parent_path());
+            if (!folder.empty())
+                hint(("Slot 1 is " + utf8Of(pathOf(folder) / "mc0") + ", slot 2 is " + utf8Of(pathOf(folder) / "mc1") +
+                      ". Saves are not moved for you: copy the mc0 folder from the old location to keep your progress.")
+                         .c_str());
+        }
 
         if (ImGui::CollapsingHeader("Advanced"))
         {
