@@ -103,13 +103,15 @@ namespace
     Settings load()
     {
         Settings s;
-        s.runner = utf8Of(pathOf(LauncherPlatform::executableDir()) /
+        // The runner ships beside the launcher; that copy is the default wherever the folder is installed.
+        const std::string bundledRunner = utf8Of(pathOf(LauncherPlatform::executableDir()) /
 #if defined(_WIN32)
-                          "ps2EntryRunner.exe"
+                                                 "ps2EntryRunner.exe"
 #else
-                          "ps2EntryRunner"
+                                                 "ps2EntryRunner"
 #endif
         );
+        s.runner = bundledRunner;
         std::ifstream in(pathOf(iniPath()));
         std::string line;
         while (std::getline(in, line))
@@ -140,6 +142,9 @@ namespace
                 s.extraEnv += value;
             }
         }
+        // Settings copied from another machine or user may name a runner that is not here.
+        if (!exists(s.runner) && exists(bundledRunner))
+            s.runner = bundledRunner;
         return s;
     }
 
