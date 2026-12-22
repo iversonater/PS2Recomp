@@ -69,7 +69,11 @@ namespace
                 std::fprintf(stderr, "[gs:replace] %zu replacement textures in %s\n", m_files.size(), dir.c_str());
                 m_text.load(dir);
             }
-            m_thread = std::thread([this] { loadLoop(); });
+            // Several loaders: a scene change asks for dozens of textures at once, and with one loader most
+            // of the wait was queueing behind the others (file reads and PNG decoding run fine side by side).
+            const unsigned cores = std::max(2u, std::thread::hardware_concurrency());
+            for (unsigned i = 0; i < std::min(4u, cores / 2u); ++i)
+                m_threads.emplace_back([this] { loadLoop(); });
         }
 
         ~Replacer() override
@@ -79,8 +83,8 @@ namespace
                 m_quit = true;
             }
             m_wake.notify_all();
-            if (m_thread.joinable())
-                m_thread.join();
+            for (auto &thread : m_threads)
+                thread.join();
         }
 
         Vulkan::ImageHandle lookup_replacement(const TextureDescriptor &desc, uint64_t rawTex0, bool &pending) override
@@ -228,7 +232,7 @@ namespace
         std::unordered_set<GSTexHash::Name, GSTexHash::NameHash> m_requested;
         std::unordered_map<GSTexHash::Name, GSTexHash::LoadedTexture, GSTexHash::NameHash> m_loaded;
         bool m_quit = false;
-        std::thread m_thread;
+        std::vector<std::thread> m_threads;
     };
 
     class Renderer
