@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <string>
 #include <thread>
 
 Spu2FrameRing::Spu2FrameRing(size_t capacityFrames, size_t prebufferFrames, size_t maxLatencyFrames, size_t targetLatencyFrames)
@@ -45,24 +46,40 @@ size_t Spu2FrameRing::push(const int16_t *samples, size_t frames)
     return count;
 }
 
+namespace
+{
+    // WSOLA time-stretch: output comes in hops of kHop frames, each a crossfade from the audio that naturally
+    // follows the last hop into a stretch of input picked near where the playback rate says it should start.
+    // Within kSeek frames either side, the start whose waveform best matches the natural continuation wins,
+    // so the crossfade joins similar waves and the pitch does not change. ~13 ms hops and +-7 ms search.
+    constexpr ptrdiff_t kHop = 640;
+    constexpr ptrdiff_t kSeek = 320;
+    // Frames kept behind the playback position, for a slower rate to search back into.
+    constexpr size_t kHistory = static_cast<size_t>(kHop + kSeek + 64);
+}
+
 size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
 {
     size_t read = m_readIndex.load(std::memory_order_relaxed);
     const size_t write = m_writeIndex.load(std::memory_order_acquire);
-    size_t queued = (write + m_capacity - read) % m_capacity;
+    const size_t queued = (write + m_capacity - read) % m_capacity; // history included
+    size_t cursor = std::min(m_cursor, queued);
+    size_t ahead = queued - cursor;
 
-    if (m_starving && queued < m_prebuffer)
+    if (m_starving && ahead < m_prebuffer)
     {
         std::memset(out, 0, frames * 2u * sizeof(int16_t));
         return 0u;
     }
     m_starving = false;
 
-    if (queued > m_maxLatency)
+    if (ahead > m_maxLatency)
     {
-        m_latencyDroppedFrames.fetch_add(queued - m_maxLatency, std::memory_order_relaxed);
-        read = (read + queued - m_maxLatency) % m_capacity;
-        queued = m_maxLatency;
+        m_latencyDroppedFrames.fetch_add(ahead - m_maxLatency, std::memory_order_relaxed);
+        cursor += ahead - m_maxLatency;
+        ahead = m_maxLatency;
+        m_nominal = static_cast<double>(cursor);
+        m_stageLength = m_stagePosition = 0u;
     }
 
     // Playback rate: 1.0 within 10% of the target, otherwise up to 5% faster (queue long) or slower
@@ -72,42 +89,98 @@ size_t Spu2FrameRing::pop(int16_t *out, size_t frames)
     {
         constexpr double kDeadBand = 0.1;
         constexpr double kMaxDeviation = 0.05;
-        const double deviation = (static_cast<double>(queued) - static_cast<double>(m_targetLatency)) /
+        const double deviation = (static_cast<double>(ahead) - static_cast<double>(m_targetLatency)) /
                                  static_cast<double>(m_targetLatency);
         if (deviation > kDeadBand || deviation < -kDeadBand)
             ratio = 1.0 + std::clamp(deviation, -1.0, 1.0) * kMaxDeviation;
     }
 
+    auto sample = [&](ptrdiff_t frame, size_t channel) -> int32_t
+    { return m_samples[((read + static_cast<size_t>(frame)) % m_capacity) * 2u + channel]; };
+    auto mono = [&](ptrdiff_t frame) -> int32_t { return sample(frame, 0) + sample(frame, 1); };
+
     size_t produced = 0u;
-    double phase = (ratio == 1.0) ? 0.0 : m_phase;
     while (produced < frames)
     {
-        const size_t base = static_cast<size_t>(phase);
-        const double frac = phase - static_cast<double>(base);
-        if (base >= queued || (frac > 0.0 && base + 1u >= queued))
-            break;
-        const size_t index0 = (read + base) % m_capacity;
-        const size_t index1 = (read + base + 1u) % m_capacity;
-        for (size_t channel = 0; channel < 2u; ++channel)
+        if (m_stagePosition < m_stageLength)
         {
-            const int16_t s0 = m_samples[index0 * 2u + channel];
-            const int16_t s1 = (frac > 0.0) ? m_samples[index1 * 2u + channel] : s0;
-            out[produced * 2u + channel] = static_cast<int16_t>(std::lrint(s0 + (s1 - s0) * frac));
+            const size_t n = std::min(frames - produced, m_stageLength - m_stagePosition);
+            std::memcpy(out + produced * 2u, &m_stage[m_stagePosition * 2u], n * 2u * sizeof(int16_t));
+            m_stagePosition += n;
+            produced += n;
+            continue;
         }
-        ++produced;
-        phase += ratio;
+        if (ratio == 1.0)
+        {
+            const size_t n = std::min(frames - produced, queued - cursor);
+            if (n == 0u)
+                break;
+            for (size_t i = 0; i < n; ++i)
+                for (size_t channel = 0; channel < 2u; ++channel)
+                    out[(produced + i) * 2u + channel] =
+                        static_cast<int16_t>(sample(static_cast<ptrdiff_t>(cursor + i), channel));
+            cursor += n;
+            produced += n;
+            m_nominal = static_cast<double>(cursor);
+            continue;
+        }
+
+        // One stretched hop: crossfade from the natural continuation into the best match near the nominal
+        // position, which advances by the rate on its own (snapping to the natural continuation instead
+        // would never change speed).
+        const ptrdiff_t natural = static_cast<ptrdiff_t>(cursor);
+        const ptrdiff_t target = static_cast<ptrdiff_t>(std::lrint(m_nominal));
+        const ptrdiff_t lo = std::max<ptrdiff_t>(0, target - kSeek);
+        const ptrdiff_t hi = target + kSeek;
+        if (std::max(natural, hi) + kHop > static_cast<ptrdiff_t>(queued))
+            break;
+        ptrdiff_t best = target < lo ? lo : target;
+        double bestScore = -1e300;
+        for (ptrdiff_t k = lo; k <= hi; k += 2)
+        {
+            double dot = 0.0, energy = 1.0;
+            for (ptrdiff_t i = 0; i < kHop; i += 2)
+            {
+                const double c = mono(k + i);
+                dot += static_cast<double>(mono(natural + i)) * c;
+                energy += c * c;
+            }
+            const double score = dot / std::sqrt(energy);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = k;
+            }
+        }
+        m_stage.resize(static_cast<size_t>(kHop) * 2u);
+        for (ptrdiff_t i = 0; i < kHop; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos(3.14159265358979 * (static_cast<double>(i) + 0.5) / kHop);
+            for (size_t channel = 0; channel < 2u; ++channel)
+                m_stage[static_cast<size_t>(i) * 2u + channel] = static_cast<int16_t>(std::lrint(
+                    sample(natural + i, channel) * (1.0 - w) + sample(best + i, channel) * w));
+        }
+        m_stageLength = static_cast<size_t>(kHop);
+        m_stagePosition = 0u;
+        cursor = static_cast<size_t>(best + kHop);
+        m_nominal += kHop * ratio;
     }
-    size_t consumed = static_cast<size_t>(phase);
-    if (consumed > queued)
-        consumed = queued;
-    m_phase = (ratio == 1.0) ? 0.0 : phase - static_cast<double>(consumed);
-    m_readIndex.store((read + consumed) % m_capacity, std::memory_order_release);
+
+    if (cursor > kHistory)
+    {
+        const size_t drop = cursor - kHistory;
+        read = (read + drop) % m_capacity;
+        cursor -= drop;
+        m_nominal -= static_cast<double>(drop);
+    }
+    m_cursor = cursor;
+    m_readIndex.store(read, std::memory_order_release);
 
     if (produced < frames)
     {
         std::memset(out + produced * 2u, 0, (frames - produced) * 2u * sizeof(int16_t));
         m_starving = true;
-        m_phase = 0.0;
+        m_stageLength = m_stagePosition = 0u;
         m_underruns.fetch_add(1u, std::memory_order_relaxed);
     }
     return produced;

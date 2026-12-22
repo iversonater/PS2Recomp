@@ -22,7 +22,8 @@ public:
     // Consumer side. Always fills `frames`, padding with silence. After running dry it waits for
     // `prebufferFrames` before resuming, so a slow producer gives gaps instead of a buzz of tiny chunks;
     // beyond `maxLatencyFrames` queued, the oldest frames are skipped to keep audio in sync. With a
-    // target latency, playback speeds up or slows down by up to 5% to hold the queue near it.
+    // target latency, playback speeds up or slows down by up to 5% to hold the queue near it; it is
+    // time-stretched (WSOLA), so the pitch stays put.
     // Returns the frames produced.
     size_t pop(int16_t *out, size_t frames);
 
@@ -36,7 +37,15 @@ private:
     size_t m_prebuffer;
     size_t m_maxLatency;
     size_t m_targetLatency;
-    double m_phase = 0.0; // fractional read position for resampling
+    // Time-stretching (WSOLA): playback position ahead of the read index (the frames before it are kept as
+    // history the search may reach back into), and one hop of stretched output not yet handed out.
+    size_t m_cursor = 0u;
+    // Where the next stretched hop should start at the playback rate; the search stays near it, so the
+    // rate is kept on average even though each hop snaps to the best-matching wave.
+    double m_nominal = 0.0;
+    std::vector<int16_t> m_stage;
+    size_t m_stageLength = 0u;
+    size_t m_stagePosition = 0u;
     std::atomic<size_t> m_readIndex{0};
     std::atomic<size_t> m_writeIndex{0};
     bool m_starving = true;
