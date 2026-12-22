@@ -1,3 +1,6 @@
+> **This fork contains a native PC port of Yu-Gi-Oh! Capsule Monster Coliseum (SLUS-20940)** with 4x resolution,
+> HD textures, widescreen and Xbox buttons. See [games/SLUS-20940](games/SLUS-20940/README.md) for what it does and how to build it from your own disc.
+
 ## PS2Recomp: PlayStation 2 Static Recompiler (Experimental)
 
 [![Discord](https://img.shields.io/badge/Discord-Join%20Server-5865F2?logo=discord&logoColor=white)](https://discord.gg/JQ8mawxUEf)
