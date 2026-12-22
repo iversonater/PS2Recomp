@@ -34,7 +34,7 @@ namespace
         bool hdTextures = true;
         bool xboxButtons = true;
         std::string customTextureDir; // optional extra replacement folder (Advanced)
-        std::string memoryCardDir;    // holds mc0 (slot 1) and mc1 (slot 2); empty = the game's folder
+        std::string memoryCardDir;    // holds mc0 (slot 1) and mc1 (slot 2); empty = per-user default
         int aspect = 0; // index into kAspects
         bool stretchMenus = false;
         bool fullscreen = false;
@@ -98,6 +98,34 @@ namespace
         if (gameFile.empty())
             return {};
         return utf8Of(pathOf(LauncherPlatform::executableDir()) / "textures" / pathOf(serialOf(gameFile)) / set);
+    }
+
+    // Memory cards live in the user's own Documents, per game (like PCSX2's Documents\PCSX2\memcards),
+    // unless a folder is chosen in the launcher.
+    std::string memoryCardFolder(const Settings &s)
+    {
+        if (!s.memoryCardDir.empty())
+            return s.memoryCardDir;
+        const std::string documents = LauncherPlatform::documentsDir();
+        if (documents.empty() || s.gameFile.empty())
+            return {};
+        return utf8Of(pathOf(documents) / "PS2Recomp" / "memcards" / pathOf(serialOf(s.gameFile)));
+    }
+
+    // Earlier builds kept the cards beside the game. The first time the default folder is used, copy them
+    // there (copy, never move), so existing progress carries over.
+    void adoptOldMemoryCards(const Settings &s, const std::string &folder)
+    {
+        if (!s.memoryCardDir.empty() || folder.empty() || s.gameFile.empty())
+            return;
+        std::error_code ec;
+        const fs::path from = pathOf(s.gameFile).parent_path(), to = pathOf(folder);
+        if (fs::exists(to / "mc0", ec))
+            return;
+        fs::create_directories(to, ec);
+        for (const char *slot : {"mc0", "mc1"})
+            if (fs::exists(from / slot, ec))
+                fs::copy(from / slot, to / slot, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
     }
 
     Settings load()
@@ -210,7 +238,7 @@ namespace
             add(bundledTextures(s.gameFile, kButtonFolderName));
         env.push_back({"PS2X_TEX_REPLACE_DIR", dirs});
         env.push_back({"PS2X_TEX_REPLACE_SKIP", s.xboxButtons ? "" : kButtonFolderName});
-        env.push_back({"PS2X_MEMCARD_DIR", s.memoryCardDir});
+        env.push_back({"PS2X_MEMCARD_DIR", memoryCardFolder(s)});
 
         std::istringstream extra(s.extraEnv);
         std::string line;
@@ -229,6 +257,7 @@ namespace
     bool play(const Settings &s, std::string &status, uintptr_t &game)
     {
         save(s);
+        adoptOldMemoryCards(s, memoryCardFolder(s));
         std::string error;
         const std::string log = utf8Of(pathOf(s.gameFile).parent_path() / "ps2x_log.txt");
         if (LauncherPlatform::launchGame(s.runner, s.gameFile, environmentFor(s), log, error, game))
@@ -429,12 +458,12 @@ int main(int argc, char *argv[])
         ImGui::TextUnformatted("Save folder (leave empty for the default)");
         pathRow("memcards", settings.memoryCardDir, true, "Choose a folder for memory cards");
         {
-            const std::string folder = !settings.memoryCardDir.empty() ? settings.memoryCardDir
-                                       : settings.gameFile.empty()    ? std::string()
-                                                                      : utf8Of(pathOf(settings.gameFile).parent_path());
+            const std::string folder = memoryCardFolder(settings);
             if (!folder.empty())
                 hint(("Slot 1 is " + utf8Of(pathOf(folder) / "mc0") + ", slot 2 is " + utf8Of(pathOf(folder) / "mc1") +
-                      ". Saves are not moved for you: copy the mc0 folder from the old location to keep your progress.")
+                      (settings.memoryCardDir.empty() ? std::string(".")
+                                                      : std::string(". Saves are not moved for you: copy the mc0 folder "
+                                                                    "from the old location to keep your progress.")))
                          .c_str());
         }
 
