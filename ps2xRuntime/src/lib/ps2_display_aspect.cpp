@@ -8,8 +8,14 @@
 
 namespace
 {
-    // Vblanks without a widened frame before the picture falls back to 4:3 (~0.25 s).
+    // Game frames in a row that must agree before the picture changes between wide and 4:3. Counted in game
+    // frames (flips of the displayed buffer), not vblanks, so a loading stall, where no new frames come,
+    // never flips it, and one stray frame does not either.
+    constexpr uint32_t kEnterWideFrames = 2;
+    constexpr uint32_t kLeaveWideFrames = 3;
+    // Until the game is first seen flipping buffers: vblanks without a widened frame before 4:3 (~0.25 s).
     constexpr uint32_t kWideHoldVblanks = 15;
+    std::atomic<uint32_t> g_wideCallsThisFrame{0};
 
     float parseAspect()
     {
@@ -66,8 +72,7 @@ namespace PS2Aspect
 
     void noteWideScene()
     {
-        g_lastWide.store(g_vblank.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        g_wide.store(widenFactor() > 1.0001f, std::memory_order_relaxed);
+        g_wideCallsThisFrame.fetch_add(1, std::memory_order_relaxed);
     }
 
     bool wideActive()
@@ -86,13 +91,47 @@ namespace PS2Aspect
         g_hook = std::move(hook);
     }
 
-    void runVblankHook(uint8_t *rdram)
+    void runVblankHook(uint8_t *rdram, uint32_t displayBuffer)
     {
         const uint32_t now = g_vblank.fetch_add(1, std::memory_order_relaxed) + 1;
         if (!rdram || widenFactor() <= 1.0001f)
             return;
         bool wide = g_wide.load(std::memory_order_relaxed);
-        if (wide && now - g_lastWide.load(std::memory_order_relaxed) > kWideHoldVblanks)
+        static bool s_seenFlip = false;
+        static uint32_t s_lastFrame = displayBuffer, s_wideRun = 0, s_narrowRun = 0;
+        if (displayBuffer != s_lastFrame)
+            s_seenFlip = true;
+        if (s_seenFlip)
+        {
+            // Decide once per game frame, from whether that frame was widened.
+            const uint32_t frame = displayBuffer;
+            if (frame != s_lastFrame)
+            {
+                s_lastFrame = frame;
+                if (g_wideCallsThisFrame.exchange(0, std::memory_order_relaxed) != 0u)
+                {
+                    ++s_wideRun;
+                    s_narrowRun = 0;
+                }
+                else
+                {
+                    ++s_narrowRun;
+                    s_wideRun = 0;
+                }
+                if (!wide && s_wideRun >= kEnterWideFrames)
+                    wide = true;
+                else if (wide && s_narrowRun >= kLeaveWideFrames)
+                    wide = false;
+                g_wide.store(wide, std::memory_order_relaxed);
+            }
+        }
+        else if (g_wideCallsThisFrame.exchange(0, std::memory_order_relaxed) != 0u)
+        {
+            g_lastWide.store(now, std::memory_order_relaxed);
+            wide = true;
+            g_wide.store(true, std::memory_order_relaxed);
+        }
+        else if (wide && now - g_lastWide.load(std::memory_order_relaxed) > kWideHoldVblanks)
         {
             wide = false;
             g_wide.store(false, std::memory_order_relaxed);

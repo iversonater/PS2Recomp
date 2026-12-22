@@ -30,7 +30,7 @@ namespace
     {
         std::string gameFile;
         std::string runner;
-        int resolution = 2; // index into kResolutions
+        int resolution = 5; // index into kResolutions (4x)
         bool hdTextures = true;
         bool xboxButtons = true;
         std::string customTextureDir; // optional extra replacement folder (Advanced)
