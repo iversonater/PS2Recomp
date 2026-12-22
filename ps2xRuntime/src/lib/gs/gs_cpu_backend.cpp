@@ -1812,6 +1812,10 @@ void GSCpuBackend::Enqueue(Command &&command)
         }
         m_queue.push_back(std::move(command));
         ++m_queueSubmitted;
+        // The GS thread checks the queue under this lock before it sleeps, so a busy GS thread
+        // needs no wake-up (VU1 output arrives one primitive at a time, ~300k commands/s).
+        if (!m_gsThreadSleeping)
+            return;
     }
     m_queueReady.notify_one();
 }
@@ -1822,7 +1826,13 @@ void GSCpuBackend::WaitForQueue() const
         return;
     std::unique_lock<std::mutex> lock(m_queueMutex);
     const uint64_t target = m_queueSubmitted;
-    m_queueProgress.wait(lock, [this, target]() { return m_queueCompleted >= target; });
+    if (m_queueCompleted.load() >= target)
+        return;
+    // Registered before the check in wait(): the GS thread bumps the count and then reads the
+    // waiter count (both seq_cst), so either it sees this waiter or the wait sees the new count.
+    m_queueProgressWaiters.fetch_add(1u);
+    m_queueProgress.wait(lock, [this, target]() { return m_queueCompleted.load() >= target; });
+    m_queueProgressWaiters.fetch_sub(1u);
 }
 
 void GSCpuBackend::RunQueue()
@@ -1835,7 +1845,9 @@ void GSCpuBackend::RunQueue()
         {
             std::unique_lock<std::mutex> lock(m_queueMutex);
             GSStatTimer idleTimer(kTimeIdle);
+            m_gsThreadSleeping = true;
             m_queueReady.wait(lock, [this]() { return m_queueStop || !m_queue.empty(); });
+            m_gsThreadSleeping = false;
             if (m_queue.empty())
                 return;
             work.swap(m_queue);
@@ -1853,8 +1865,13 @@ void GSCpuBackend::RunQueue()
                 std::cerr << "[GS] command " << static_cast<int>(command.kind) << " failed on the GS thread: " << error.what() << std::endl;
             }
             // Readers wait on completed commands, so batches still queued would hold them up needlessly.
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            ++m_queueCompleted;
+            m_queueCompleted.fetch_add(1u);
+            if (m_queueProgressWaiters.load() != 0u)
+            {
+                // Taking the lock orders this after a waiter's check-then-sleep, so the notify is not lost.
+                { std::lock_guard<std::mutex> lock(m_queueMutex); }
+                m_queueProgress.notify_all();
+            }
         }
         bool idle = false;
         {

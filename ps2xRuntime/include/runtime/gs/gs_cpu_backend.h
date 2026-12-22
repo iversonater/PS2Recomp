@@ -380,7 +380,11 @@ private:
     // GS thread swaps its cleared vector back, so capacity is reused instead of freed.
     std::vector<Command> m_queue;
     uint64_t m_queueSubmitted = 0;
-    uint64_t m_queueCompleted = 0;
+    // Written by the GS thread without the queue lock; readers that wait on it register in
+    // m_queueProgressWaiters so the GS thread only locks and notifies when someone is waiting.
+    std::atomic<uint64_t> m_queueCompleted{0};
+    mutable std::atomic<uint32_t> m_queueProgressWaiters{0};
+    bool m_gsThreadSleeping = false; // guarded by m_queueMutex
     bool m_queueStop = false;
     const GSRegisters *m_displayRegs = nullptr;
     uint64_t m_lastQueuedVSync = 0;
