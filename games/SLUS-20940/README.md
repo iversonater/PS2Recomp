@@ -143,6 +143,8 @@ F11 toggles fullscreen and F1 the runtime debug overlay (when enabled in the lau
 
 ## Credits
 
+* Port by [iversonater](https://github.com/iversonater), developed together with
+  [Claude](https://claude.com/claude-code) (Anthropic), which co-authored the code.
 * [PS2Recomp](https://github.com/ran-j/PS2Recomp) and its contributors: the recompiler and runtime.
 * [paraLLEl-GS](https://github.com/Arntzen-Software/parallel-gs) by Arntzen Software: the GPU renderer (LGPL-3.0+).
 * Widescreen hook based on the PCSX2 widescreen patch for SLUS-20940 by Arapapa.
