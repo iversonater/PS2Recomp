@@ -1,0 +1,68 @@
+paraLLEl-GS: HD replacement textures keep their resolution on UI sprites.
+
+Apply after parallel-gs-4x-scanout.patch, then rebuild the shader bank as that patch describes.
+
+Sprites and flat UI primitives snap attribute interpolation to single-sampled pixels, so a replacement
+image on them was read once per original pixel and looked like the original texture. Primitives whose
+texture is a replacement now carry TEX_REPLACEMENT_BIT and interpolate UVs per sample, centred on the
+single-sampled position (no shift, no atlas bleed); coverage still snaps as before.
+
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index 1fa7c21..a8b9bf6 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -1873,6 +1873,9 @@ void GSInterface::drawing_kick_update_state(FBFeedbackMode feedback_mode, const
+ 				if ((info.flags & TEX_INFO_FORCE_SAMPLE_MAPPING) != 0)
+ 					p.tex |= TEX_SAMPLE_MAPPING_BIT;
+ 			}
++			if (!replacement_images.empty() && tex_index < render_pass.held_images.size() &&
++			    replacement_images.count(render_pass.held_images[tex_index].get()) != 0)
++				p.tex |= TEX_REPLACEMENT_BIT;
+ 		}
+ 
+ 		if (ctx.tex1.desc.mmin_has_mipmap() && !hacks.disable_mipmaps)
+diff --git a/gs/shaders/data_structures.h b/gs/shaders/data_structures.h
+index 62882ab..e68dd14 100644
+--- a/gs/shaders/data_structures.h
++++ b/gs/shaders/data_structures.h
+@@ -251,6 +251,9 @@ CONSTEXPR int TEX_MAX_MIP_LEVEL_BITS = 3;
+ CONSTEXPR int TEX_PER_SAMPLE_BIT = 1 << 24;
+ CONSTEXPR int TEX_SAMPLE_MAPPING_BIT = 1 << 25;
+ CONSTEXPR int TEX_SAMPLE_RESOLVED_BIT = 1 << 26;
++// The texture is a host replacement image (higher resolution than VRAM): interpolate its UVs per sample
++// even where the primitive snaps attributes (UI sprites), or the extra resolution is thrown away.
++CONSTEXPR int TEX_REPLACEMENT_BIT = 1 << 27;
+ /////
+ 
+ // PrimitiveAttribute::tex2
+diff --git a/gs/shaders/ubershader.comp b/gs/shaders/ubershader.comp
+index 33be934..24eeb29 100644
+--- a/gs/shaders/ubershader.comp
++++ b/gs/shaders/ubershader.comp
+@@ -879,7 +879,25 @@ ShadeResultEarly shade_early(uint primitive_index)
+ 	if (SUPER_SAMPLE && res.request.coverage != 0)
+ 	{
+ 		uint snap_state = prim_state & (SNAP_RASTER_BIT | SNAP_ATTR_BIT);
+-		if (snap_state == SNAP_ATTR_BIT)
++		bool replacement = (primitive_attr.data[primitive_index].tex & TEX_REPLACEMENT_BIT) != 0;
++		if (replacement && (snap_state & SNAP_ATTR_BIT) != 0)
++		{
++			// Coverage stays as decided above; only the UVs go per sample. The sample grid is centred on
++			// the single-sampled position (subtract half the step across it), so the average UV is the
++			// native one and nearest-sampled atlases do not bleed into their neighbours.
++			ivec2 snapped = tile.fb_pixel & registers.snap_raster_mask;
++			int k = (1 << SAMPLING_RATE_DIM_LOG2) - 1;
++			vec2 at_sample = evaluate_barycentric_ij(prim.b, prim.c, prim.inv_area,
++				prim.error_i, prim.error_j, tile.fb_pixel, SAMPLING_RATE_DIM_LOG2);
++			vec2 at_origin = evaluate_barycentric_ij(prim.b, prim.c, prim.inv_area,
++				prim.error_i, prim.error_j, snapped, SAMPLING_RATE_DIM_LOG2);
++			vec2 at_far = evaluate_barycentric_ij(prim.b, prim.c, prim.inv_area,
++				prim.error_i, prim.error_j, snapped + ivec2(k), SAMPLING_RATE_DIM_LOG2);
++			vec2 bary = at_sample - 0.5 * (at_far - at_origin);
++			i = bary.x;
++			j = bary.y;
++		}
++		else if (snap_state == SNAP_ATTR_BIT)
+ 		{
+ 			// Classic MSAA.
+ 			vec2 bary = evaluate_barycentric_ij(prim.b, prim.c, prim.inv_area,
