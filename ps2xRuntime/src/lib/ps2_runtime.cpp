@@ -35,6 +35,11 @@
 #include <unordered_map>
 #include <sstream>
 
+#if defined(_WIN32)
+// Declared here because windows.h clashes with raylib's names.
+extern "C" __declspec(dllimport) unsigned long __stdcall SetThreadExecutionState(unsigned long flags);
+#endif
+
 namespace ps2_stubs
 {
     void resetSifState();
@@ -2730,6 +2735,26 @@ void main()
     };
 
     uint64_t tick = 0;
+#if defined(_WIN32)
+    // Controller input does not count as activity for Windows, so ask it not to turn the screen off or sleep
+    // while the game is showing. On its own thread because this loop is paused while the window is minimized;
+    // the request belongs to the thread, so Windows drops it when the thread or the game ends.
+    std::atomic<bool> keepAwakeStop{false};
+    std::thread keepAwakeThread([&keepAwakeStop]()
+    {
+        constexpr unsigned long kContinuous = 0x80000000ul, kSystemRequired = 0x1ul, kDisplayRequired = 0x2ul;
+        bool held = false;
+        while (!keepAwakeStop.load(std::memory_order_relaxed))
+        {
+            if (const bool wanted = !IsWindowMinimized(); wanted != held)
+            {
+                SetThreadExecutionState(wanted ? kContinuous | kSystemRequired | kDisplayRequired : kContinuous);
+                held = wanted;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    });
+#endif
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         PS2_IF_AGRESSIVE_LOGS({
@@ -2818,6 +2843,10 @@ void main()
         }
     }
 
+#if defined(_WIN32)
+    keepAwakeStop.store(true, std::memory_order_relaxed);
+    keepAwakeThread.join();
+#endif
     requestStop();
     if (gameThread.joinable())
     {
