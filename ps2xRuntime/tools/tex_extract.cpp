@@ -329,6 +329,144 @@ namespace
         }
     }
 
+    uint32_t pow2Up(uint32_t v)
+    {
+        uint32_t p = 1;
+        while (p < v)
+            p <<= 1;
+        return p;
+    }
+    uint32_t pow2Down(uint32_t v)
+    {
+        uint32_t p = 1;
+        while (p * 2u <= v)
+            p <<= 1;
+        return p;
+    }
+
+    // Dialog characters are "Q_" containers too, but drawn in two other ways:
+    //  - mouth animations (small rectangles): all frames packed into one power-of-two texture;
+    //  - full bodies (rectangles over 256 pixels): cut into blocks of a 64-pixel grid. This follows the
+    //    game's own routine (0x33C690): scan the grid, skip empty cells, and take the largest block that
+    //    has no empty cell, rounded down to powers of two and kept square or 2:1.
+    void scanCharacters(const std::vector<uint8_t> &data, const std::string &file, std::vector<IgbImage> &out)
+    {
+        for (size_t i = 0; i + 8 <= data.size(); i += 16)
+        {
+            if (data[i] != 'Q' || data[i + 1] != '_')
+                continue;
+            const uint32_t count = rd16(data.data() + i + 2);
+            const uint32_t dataOffset = rd32(data.data() + i + 4);
+            if (!count || count > 256u || dataOffset != 8u + 16u * count + 0x200u || i + dataOffset > data.size())
+                continue;
+            struct Rect
+            {
+                uint32_t offset;
+                int x, y, w, h;
+            };
+            std::vector<Rect> rects(count);
+            int minX = 0, minY = 0, maxX = 0, maxY = 0;
+            bool ok = true, big = false;
+            for (uint32_t k = 0; k < count && ok; ++k)
+            {
+                const uint8_t *r = data.data() + i + 4 + 16 * k;
+                const uint32_t packed = rd32(r + 4);
+                Rect &rc = rects[k];
+                rc.offset = rd32(r);
+                rc.x = int(packed >> 20);
+                rc.y = int((packed >> 8) & 0xFFFu);
+                if (int32_t(packed) < 0 && rc.y)
+                    rc.y -= 0x1000;
+                rc.w = rd16(r + 8);
+                rc.h = rd16(r + 10);
+                ok = rc.w && rc.h && rc.w <= 1024 && rc.h <= 1024 && i + rc.offset + size_t(rc.w) * rc.h <= data.size();
+                big = big || rc.w > 256 || rc.h > 256;
+                minX = k ? std::min(minX, rc.x) : rc.x;
+                minY = k ? std::min(minY, rc.y) : rc.y;
+                maxX = std::max(maxX, rc.x + rc.w);
+                maxY = std::max(maxY, rc.y + rc.h);
+            }
+            const uint32_t w = uint32_t(maxX - minX), h = uint32_t(maxY - minY);
+            if (!ok || w > 1024 || h > 1024 || (count == 1u && !big))
+                continue;
+            std::vector<uint8_t> all(size_t(w) * h, 0);
+            for (const Rect &rc : rects)
+                for (int y = 0; y < rc.h; ++y)
+                    std::memcpy(&all[size_t(rc.y - minY + y) * w + (rc.x - minX)],
+                                data.data() + i + rc.offset + size_t(y) * rc.w, rc.w);
+
+            std::vector<uint8_t> clut(1024);
+            for (uint32_t k = 0; k < 256; ++k)
+            {
+                // Entries 0 and 1 take entry 2's colour: 0 is transparent, 1 the half-transparent shadow.
+                const uint32_t c = rd16(data.data() + i + 8 + 16 * count + 2 * std::max(k, 2u));
+                const uint32_t a = k == 0 ? 0u : k == 1 ? 0x7Fu : 0xFFu;
+                const uint32_t rgba = ((c & 0x1Fu) << 3) | (((c >> 5) & 0x1Fu) << 11) | (((c >> 10) & 0x1Fu) << 19) | (a << 24);
+                std::memcpy(&clut[4 * k], &rgba, 4);
+            }
+            const auto emit = [&](uint32_t x0, uint32_t y0, uint32_t tw, uint32_t th)
+            {
+                IgbImage img;
+                img.source = file + "@" + std::to_string(i) + "#" + std::to_string(x0) + ":" + std::to_string(y0);
+                img.name = "Q_ character " + std::to_string(w) + "x" + std::to_string(h);
+                img.width = tw;
+                img.height = th;
+                img.pfmt = 0x10000u;
+                img.bitsIdx = 8;
+                img.pixels.assign(size_t(tw) * th, 0);
+                for (uint32_t y = 0; y < th && y0 + y < h; ++y)
+                    if (x0 < w)
+                        std::memcpy(&img.pixels[size_t(y) * tw], &all[size_t(y0 + y) * w + x0], std::min(tw, w - x0));
+                img.clut = clut;
+                out.push_back(std::move(img));
+            };
+
+            if (!big)
+            {
+                uint32_t pw = pow2Up(w), ph = pow2Up(h);
+                ph = std::max(ph, pw / 2u);
+                pw = std::max(pw, ph);
+                emit(0, 0, pw, ph);
+                continue;
+            }
+            const uint32_t cells = (pow2Up(std::max(w, h)) + 63u) / 64u;
+            std::vector<uint8_t> used(size_t(cells) * cells, 0);
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                    if (all[size_t(y) * w + x])
+                        used[size_t(y / 64u) * cells + x / 64u] = 1;
+            for (uint32_t r = 0; r < cells; ++r)
+                for (uint32_t c = 0; c < cells; ++c)
+                {
+                    if (!used[size_t(r) * cells + c])
+                        continue;
+                    uint32_t right = cells, row = r;
+                    for (; row < cells; ++row)
+                    {
+                        uint32_t end = c;
+                        while (end < cells && used[size_t(row) * cells + end])
+                            ++end;
+                        if (end >= right)
+                            continue;
+                        if (end - c < row - r)
+                            break;
+                        right = end;
+                    }
+                    uint32_t tw = std::min(pow2Down((right - c) * 64u), 512u);
+                    uint32_t th = std::min(pow2Down((row - r) * 64u), 512u);
+                    th = std::min(th, tw);
+                    if (th < tw / 2u)
+                        tw = th;
+                    else if (th < tw)
+                        th = tw / 2u;
+                    emit(c * 64u, r * 64u, tw, th);
+                    for (uint32_t y = r; y < r + th / 64u; ++y)
+                        for (uint32_t x = c; x < c + tw / 64u; ++x)
+                            used[size_t(y) * cells + x] = 0;
+                }
+        }
+    }
+
     void scanFile(const fs::path &path, std::vector<IgbImage> &out, size_t &igbs)
     {
         FILE *f = std::fopen(path.string().c_str(), "rb");
@@ -362,6 +500,7 @@ namespace
             }
         }
         scanQContainers(data, path.filename().string(), out);
+        scanCharacters(data, path.filename().string(), out);
     }
 }
 
@@ -596,9 +735,14 @@ int main(int argc, char **argv)
     {
         std::vector<uint32_t> rgba;
         std::string name;
-        if (!build(images[i], variants[bestOf[i] >= 0 ? bestOf[i] : best], name, rgba) || !written.insert(name).second)
+        if (!build(images[i], variants[bestOf[i] >= 0 ? bestOf[i] : best], name, rgba))
             continue;
         const IgbImage &img = images[i];
+        // The index lists every place a texture is used, so sprites can be put back together from it.
+        if (csv)
+            std::fprintf(csv, "%s,%u,%u,\"%s\",%s\n", name.c_str(), img.width, img.height, img.name.c_str(), img.source.c_str());
+        if (!written.insert(name).second)
+            continue;
         const fs::path file = fs::path(outDir) / (name + ".png");
         if (!fs::exists(file))
         {
@@ -608,8 +752,6 @@ int main(int argc, char **argv)
         }
         if (!known.empty() && !known.count(name))
             ++fresh;
-        if (csv)
-            std::fprintf(csv, "%s,%u,%u,\"%s\",%s\n", name.c_str(), img.width, img.height, img.name.c_str(), img.source.c_str());
     }
     if (csv)
         std::fclose(csv);
