@@ -63,6 +63,12 @@ namespace
     constexpr uint32_t kISemaResumePc = 0x00160310u;
     constexpr uint32_t kISemaDriverPc = 0x00160320u;
     constexpr uint32_t kISemaHandlerPc = 0x00160330u;
+    constexpr uint32_t kISemaHandlerTailPc = 0x00160340u;
+    constexpr uint32_t kISemaDriverTailPc = 0x00160348u;
+    constexpr uint32_t kMaskedStartPc = 0x00160350u;
+    constexpr uint32_t kMaskedBodyPc = 0x00160360u;
+    constexpr uint32_t kMaskedDonePc = 0x00160370u;
+    constexpr uint32_t kMaskedHandlerPc = 0x00160380u;
     constexpr uint32_t kEventWaitPc = 0x00160400u;
     constexpr uint32_t kEventResumePc = 0x00160410u;
     constexpr uint32_t kEventProducerPc = 0x00160420u;
@@ -226,6 +232,66 @@ namespace
         runtime->requestStop();
     }
 
+    // A handler that returns to the scheduler between its iSignalSema and its last step, as long ones do.
+    void schedulerISemaSplitHandler(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_dispatchTrace.push_back(3);
+        runtime->eeScheduler().signalSemaphore(g_testSemaphoreId, true);
+        ctx->pc = kISemaHandlerTailPc;
+    }
+
+    // Stays alive, so the handler runs on top of this low-priority thread.
+    void schedulerISemaLiveDriver(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_dispatchTrace.push_back(2);
+        ctx->pc = kISemaDriverTailPc;
+        runtime->eeScheduler().dispatchIrq(true, 5u);
+    }
+
+    void schedulerISemaDriverTail(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_dispatchTrace.push_back(6);
+        ctx->pc = 0u;
+    }
+
+    void schedulerISemaHandlerTail(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_dispatchTrace.push_back(4);
+        ctx->pc = 0u;
+    }
+
+    void schedulerMaskedStart(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_dispatchTrace.push_back(1);
+        EeScheduler &scheduler = runtime->eeScheduler();
+        scheduler.addIrqHandler(true, 5u, kMaskedHandlerPc, true, 0u, 0u, 0u);
+        scheduler.setIrqCauseEnabled(true, 5u, true);
+        ctx->cop0_status &= ~0x10000u; // DI
+        ctx->pc = kMaskedBodyPc;
+        scheduler.dispatchIrq(true, 5u);
+    }
+
+    void schedulerMaskedBody(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_dispatchTrace.push_back(2);
+        ctx->cop0_status |= 0x10000u; // EI
+        g_dispatchTrace.push_back(runtime->eeCheckpointDue() ? 3 : -3);
+        ctx->pc = kMaskedDonePc;
+    }
+
+    void schedulerMaskedHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_dispatchTrace.push_back(4);
+        ctx->pc = 0u;
+    }
+
+    void schedulerMaskedDone(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_dispatchTrace.push_back(5);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
     void schedulerISemaHandler(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_dispatchTrace.push_back(3);
@@ -247,6 +313,7 @@ namespace
         EeScheduler &scheduler = runtime->eeScheduler();
         g_testSemaphoreId = scheduler.createSemaphore(0, 1, 0u, 0u);
         scheduler.addIrqHandler(true, 5u, kISemaHandlerPc, true, 0u, 0u, 0u);
+        scheduler.setIrqCauseEnabled(true, 5u, true);
 
         EeThreadCreateParams driver{};
         driver.entry = kISemaDriverPc;
@@ -630,6 +697,44 @@ void register_ps2_runtime_interrupt_tests()
                 t.Equals(static_cast<uint32_t>(semaphore->waiters.size()), 0u,
                          "the awakened waiter must be removed from the semaphore queue");
             }
+        });
+
+        tc.Run("a thread woken by an IRQ handler waits for the whole handler", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(kISemaWaitPc, schedulerISemaWait);
+            env.runtime.registerFunction(kISemaResumePc, schedulerISemaResume);
+            env.runtime.registerFunction(kISemaDriverPc, schedulerISemaLiveDriver);
+            env.runtime.registerFunction(kISemaDriverTailPc, schedulerISemaDriverTail);
+            env.runtime.registerFunction(kISemaHandlerPc, schedulerISemaSplitHandler);
+            env.runtime.registerFunction(kISemaHandlerTailPc, schedulerISemaHandlerTail);
+
+            g_dispatchTrace.clear();
+            R5900Context mainContext{};
+            mainContext.pc = kISemaWaitPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            const std::vector<int> expected{1, 2, 3, 4, 5};
+            t.IsTrue(g_dispatchTrace == expected, "the waiter must not run in the middle of the handler");
+        });
+
+        tc.Run("DI holds an IRQ until EI", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(kMaskedStartPc, schedulerMaskedStart);
+            env.runtime.registerFunction(kMaskedBodyPc, schedulerMaskedBody);
+            env.runtime.registerFunction(kMaskedDonePc, schedulerMaskedDone);
+            env.runtime.registerFunction(kMaskedHandlerPc, schedulerMaskedHandler);
+
+            g_dispatchTrace.clear();
+            R5900Context mainContext{};
+            mainContext.pc = kMaskedStartPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            const std::vector<int> expected{1, 2, 3, 4, 5};
+            t.IsTrue(g_dispatchTrace == expected, "the handler must wait for EI and then run at the next checkpoint");
         });
 
         tc.Run("event-flag completion writes observed bits before strict-priority resume", [](TestCase &t)

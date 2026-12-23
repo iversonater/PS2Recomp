@@ -296,7 +296,8 @@ void EeScheduler::run()
         const bool irqMasked = !m_pendingInvocations.empty() && running->invocations.empty() &&
                                m_pendingInvocations.front().kind == GuestInvocationKind::Interrupt &&
                                (context.cop0_status & kStatusEie) == 0u;
-        m_irqMaskedContext = irqMasked ? &context : nullptr;
+        const bool switchHeld = m_rescheduleRequested && (context.cop0_status & kStatusEie) == 0u;
+        m_irqMaskedContext = (irqMasked || switchHeld) ? &context : nullptr;
         if (!m_pendingInvocations.empty() && running->invocations.empty() && !frontIsGsIrq && !irqMasked)
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
@@ -357,16 +358,7 @@ void EeScheduler::run()
         }
 
         m_irqMaskedContext = nullptr;
-        processPendingEvents();
-        if (m_rescheduleRequested && m_currentThreadId != 0)
-        {
-            GuestThread *preempted = currentThread();
-            assert(preempted != nullptr);
-            enqueueReady(*preempted, !m_timeSliceExpired);
-            m_currentThreadId = 0;
-            m_rescheduleRequested = false;
-            m_timeSliceExpired = false;
-        }
+        processPendingEvents(); // also applies a pending preemption
     }
 
     m_guestExecuting.store(false, std::memory_order_release);
@@ -464,6 +456,10 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     }
 
     const GuestThread *running = currentThread();
+    if (running != nullptr && switchBlocked(*running))
+    {
+        return false; // the slice ends once the handler returns or the thread does EI
+    }
     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
     {
         m_rescheduleRequested = true;
@@ -1856,6 +1852,24 @@ void EeScheduler::requestPreemptionIfHigher(const GuestThread &readyThread, bool
     }
 }
 
+// The EE switches threads on the way out of an interrupt, never inside a handler, and nothing can preempt a
+// thread that has interrupts off. Capsule Monster Coliseum's DMA handler wakes the main thread and then clears
+// its "waiting" flag; when the main thread ran in between, the handler later wiped the flag of its next wait
+// and it slept forever.
+bool EeScheduler::switchBlocked(const GuestThread &running)
+{
+    for (const GuestInvocation &invocation : running.invocations)
+    {
+        if (invocation.kind == GuestInvocationKind::Interrupt || invocation.kind == GuestInvocationKind::Alarm ||
+            invocation.kind == GuestInvocationKind::GsCallback)
+        {
+            return true;
+        }
+    }
+    const R5900Context &context = running.invocations.empty() ? running.context : running.invocations.back().context;
+    return (context.cop0_status & kStatusEie) == 0u;
+}
+
 void EeScheduler::applyPendingPreemption()
 {
     if (!m_rescheduleRequested)
@@ -1870,6 +1884,10 @@ void EeScheduler::applyPendingPreemption()
     }
     GuestThread *self = currentThread();
     assert(self != nullptr);
+    if (switchBlocked(*self))
+    {
+        return; // stays requested
+    }
     enqueueReady(*self, !m_timeSliceExpired);
     m_currentThreadId = 0;
     m_rescheduleRequested = false;

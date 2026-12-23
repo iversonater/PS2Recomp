@@ -389,6 +389,7 @@ private:
     void makeReady(GuestThread &thread, int result, bool interruptSafe);
     void requestPreemptionIfHigher(const GuestThread &readyThread, bool interruptSafe);
     void applyPendingPreemption();
+    [[nodiscard]] static bool switchBlocked(const GuestThread &running);
     void processPendingEvents();
     void processDueDeadlines();
     void processEvent(const EeEvent &event);
@@ -442,7 +443,8 @@ private:
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_checkpointPending{false};
-    // Running context that has interrupts off (DI) while an interrupt waits for it; only set while it executes.
+    // Running context that has interrupts off (DI) while an interrupt or thread switch waits for it; only set
+    // while it executes.
     const R5900Context *m_irqMaskedContext = nullptr;
     uint32_t m_debugPublishCountdown = 0u;
 
