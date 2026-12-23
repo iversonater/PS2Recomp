@@ -2698,6 +2698,37 @@ void main()
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 
+    // Freeze report: a running game starts DMA transfers all the time, so none for 5 s means it hung. Say once
+    // where, since a hang otherwise leaves no trace in the logs.
+    uint64_t freezeDmaCount = 0u;
+    auto freezeSince = std::chrono::steady_clock::now();
+    bool freezeReported = false;
+    const auto checkFreeze = [&]()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t dmaCount = m_memory.dmaStartCount();
+        if (dmaCount != freezeDmaCount)
+        {
+            if (freezeReported)
+                std::cerr << "[freeze] the game is running again" << std::endl;
+            freezeDmaCount = dmaCount;
+            freezeSince = now;
+            freezeReported = false;
+            return;
+        }
+        if (freezeReported || now - freezeSince < std::chrono::seconds(5))
+            return;
+        freezeReported = true;
+        const auto ee = m_eeScheduler->snapshot();
+        std::cerr << "[freeze] no DMA for 5 s: pc=0x" << std::hex << m_debugPc.load(std::memory_order_relaxed)
+                  << " ra=0x" << m_debugRa.load(std::memory_order_relaxed)
+                  << " sp=0x" << m_debugSp.load(std::memory_order_relaxed) << std::dec;
+        for (const auto &thread : ee.threads)
+            std::cerr << " | thread " << thread.id << " status=" << static_cast<int>(thread.status)
+                      << " pc=0x" << std::hex << thread.pc << " ra=0x" << thread.ra << std::dec;
+        std::cerr << std::endl;
+    };
+
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
@@ -2733,6 +2764,7 @@ void main()
 
             }
         });
+        checkFreeze();
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
@@ -2763,7 +2795,13 @@ void main()
             SetShaderValue(presentShader, presentTexSizeLoc, texSize, SHADER_UNIFORM_VEC2);
             BeginShaderMode(presentShader);
         }
+        // The frame is opaque: draw it with blending off, so its alpha (the GS's own) never matters and
+        // the renderer need not rewrite it per pixel.
+        rlDrawRenderBatchActive();
+        rlDisableColorBlend();
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        rlDrawRenderBatchActive();
+        rlEnableColorBlend();
         if (usePresentShader)
             EndShaderMode();
         if (m_debugUiInitialized && m_debugUiDrawCallback)
@@ -2774,7 +2812,7 @@ void main()
 
         if (WindowShouldClose())
         {
-            RUNTIME_LOG("[run] window close requested, breaking out of loop");
+            std::cerr << "[run] window closed" << std::endl;
             requestStop();
             break;
         }
@@ -2786,13 +2824,7 @@ void main()
         gameThread.join();
     }
 
-        // The frame is opaque: draw it with blending off, so its alpha (the GS's own) never matters and
-        // the renderer need not rewrite it per pixel.
-        rlDrawRenderBatchActive();
-        rlDisableColorBlend();
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
-        rlDrawRenderBatchActive();
-        rlEnableColorBlend();
     {
         m_debugUiShutdownCallback(*this, m_debugUiUserData);
         m_debugUiInitialized = false;
