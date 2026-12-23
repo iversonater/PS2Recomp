@@ -20,6 +20,8 @@ namespace
 {
     // How many checkpoints pass between host-clock checks for the wall-clock catch-up.
     constexpr uint32_t kWallCheckIntervalCheckpoints = 256u;
+    // COP0 Status.EIE: cleared by DI, set by EI.
+    constexpr uint32_t kStatusEie = 0x10000u;
     constexpr int KE_OK = 0;
     constexpr int KE_ERROR = -1;
     constexpr int KE_ILLEGAL_PRIORITY = -403;
@@ -288,7 +290,14 @@ void EeScheduler::run()
         const bool frontIsGsIrq = !gsIrqPreempt && !m_pendingInvocations.empty() &&
                                   m_pendingInvocations.front().kind == GuestInvocationKind::Interrupt &&
                                   getRegU32(&m_pendingInvocations.front().context, 4) == 0u;
-        if (!m_pendingInvocations.empty() && running->invocations.empty() && !frontIsGsIrq)
+        // DI (Status.EIE clear) holds interrupts off, as on hardware. Games guard data shared with their
+        // handlers this way: Capsule Monster Coliseum walks a list its GS handler frees, and a handler
+        // delivered mid-walk sent it into blank entries and a call to address 0.
+        const bool irqMasked = !m_pendingInvocations.empty() && running->invocations.empty() &&
+                               m_pendingInvocations.front().kind == GuestInvocationKind::Interrupt &&
+                               (context.cop0_status & kStatusEie) == 0u;
+        m_irqMaskedContext = irqMasked ? &context : nullptr;
+        if (!m_pendingInvocations.empty() && running->invocations.empty() && !frontIsGsIrq && !irqMasked)
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
@@ -347,6 +356,7 @@ void EeScheduler::run()
             throw;
         }
 
+        m_irqMaskedContext = nullptr;
         processPendingEvents();
         if (m_rescheduleRequested && m_currentThreadId != 0)
         {
@@ -399,6 +409,13 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
     {
+        return true;
+    }
+
+    // An interrupt was held back because the thread had them off: deliver it as soon as it does EI.
+    if (m_irqMaskedContext != nullptr && (m_irqMaskedContext->cop0_status & kStatusEie) != 0u)
+    {
+        m_irqMaskedContext = nullptr;
         return true;
     }
 

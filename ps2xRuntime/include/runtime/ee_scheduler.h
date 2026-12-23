@@ -442,6 +442,8 @@ private:
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_checkpointPending{false};
+    // Running context that has interrupts off (DI) while an interrupt waits for it; only set while it executes.
+    const R5900Context *m_irqMaskedContext = nullptr;
     uint32_t m_debugPublishCountdown = 0u;
 
     mutable std::mutex m_eventMutex;
