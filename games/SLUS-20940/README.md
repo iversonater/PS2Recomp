@@ -42,9 +42,15 @@ The game itself runs at its original 30 fps; its game speed is tied to the frame
 ## HD texture pack
 
 The HD textures are **not** in this repository (they are several GB). They are attached to this
-repository's **Releases** as `textures-SLUS-20940-*.zip`: unzip all parts into
-`<build>\ps2xRuntime\Release\textures\SLUS-20940\`, which should then contain `hd`, `text_hd` and
-`xbox_buttons`. The launcher finds them there.
+repository's **Releases** as `textures-SLUS-20940-*.zip`:
+
+1. Unzip parts 1 to 4 into `<build>\ps2xRuntime\Release\textures\`.
+2. Then unzip `textures-SLUS-20940-characters-update.zip` into the same folder, **last**, and let it
+   overwrite the older files. It removes the squares around characters' mouths and adds missing
+   character textures.
+
+`textures\SLUS-20940\` should then contain `hd`, `text_hd` and `xbox_buttons`. The launcher finds
+them there.
 
 Any PCSX2 replacement pack for SLUS-20940 also works: point the launcher's custom texture folder at it.
 
