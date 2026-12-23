@@ -24,6 +24,7 @@ quality-of-life fixes.
 | **Audio** | SPU2 audio with time-stretching (WSOLA): when the game slows down, the sound keeps its pitch instead of dropping like a slowing record. |
 | **Performance** | Fixes so scenes that ran at 20 fps run at the intended 30, no input lag in long lists, and VU1 microcode recompiled to native code. |
 | **Saves** | Memory cards are folders: Documents\PS2Recomp\memcards\SLUS-20940\mc0 (slot 1) and mc1 (slot 2) by default, or any folder chosen in the launcher. PCSX2 saves can be converted with [mymcplus](https://github.com/thestr4ng3r/mymcplus). |
+| **Mods** | The launcher can start your own copy of a PCSX2 memory mod together with the game (Windows). See [Mods](#mods). |
 | **Launcher** | Resolution, HD textures on/off, Xbox or PlayStation buttons, aspect ratio, menu stretching, fullscreen (F11 while playing), memory card folder, custom texture folder and extra options. Settings are kept in launcher.ini next to it. |
 
 The game itself runs at its original 30 fps; its game speed is tied to the frame rate, so there is no 60 fps mode.
@@ -128,6 +129,26 @@ compiler can run out of heap.
 Unzip the texture pack (see above), run `out\build\ps2xRuntime\Release\ps2xLauncher.exe`, choose
 `SLUS_209.40` in your disc folder, and press Play. `ps2xLauncher.exe --play` starts straight away
 with the saved settings, which is handy for a Steam shortcut.
+
+## Mods
+
+Some PCSX2 mods are separate Windows programs that edit the game's memory while it runs. The launcher
+can start one with the game. No mods are included or endorsed here: use your own copy from its
+official source, and check that its license allows this use.
+
+1. Unzip the mod, keeping its files together.
+2. In the launcher, under **Mods**, tick *Start a mod with the game* and browse to the mod's `.exe`.
+3. Press Play. The mod opens together with the game; follow its own instructions from there (Alt+Tab
+   if the game is fullscreen).
+
+The mod's window closes with the game (unless the launcher is set to stay open: then close it
+yourself). Close PCSX2 before playing with a mod, or the mod may attach to PCSX2 instead. Back up your
+memory card folder first.
+
+How it works: the port makes its game memory available the same way PCSX2 does (an exported `EEmem`
+pointer), and with a mod on, the launcher runs the game under the name `pcsx2-qt.exe` so the mod finds
+it. The mod itself is not changed. Only mods that change game data can work: the game's code is
+compiled into the port. Please report problems with this port here, not to a mod's author.
 
 ## Controls
 

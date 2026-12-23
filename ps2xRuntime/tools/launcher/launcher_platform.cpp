@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <tlhelp32.h>
 
 #include <map>
 
@@ -198,6 +199,81 @@ namespace LauncherPlatform
             CloseHandle(reinterpret_cast<HANDLE>(game));
     }
 
+    bool isRunning(const std::string &exeName)
+    {
+        const std::wstring wanted = widen(exeName);
+        bool found = false;
+        const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE)
+            return false;
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        for (BOOL ok = Process32FirstW(snapshot, &entry); ok && !found; ok = Process32NextW(snapshot, &entry))
+            found = _wcsicmp(entry.szExeFile, wanted.c_str()) == 0;
+        CloseHandle(snapshot);
+        return found;
+    }
+
+    std::string runnerAlias(const std::string &runner, const std::string &exeName, std::string &error)
+    {
+        const std::wstring source = widen(runner), folder = parentOf(source);
+        const std::wstring alias = folder + L"\\" + widen(exeName);
+        if (GetFileAttributesW((folder + L"\\Qt6Core.dll").c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            error = "the game is in the same folder as PCSX2; move it to a folder of its own";
+            return {};
+        }
+        if (GetFileAttributesW(alias.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(alias.c_str()))
+        {
+            error = exeName + " could not be replaced: " + lastError();
+            return {};
+        }
+        if (!CreateHardLinkW(alias.c_str(), source.c_str(), nullptr) && !CopyFileW(source.c_str(), alias.c_str(), FALSE))
+        {
+            error = exeName + " could not be created: " + lastError();
+            return {};
+        }
+        return narrow(alias);
+    }
+
+    bool openProgram(const std::string &path, std::string &error, uintptr_t &program)
+    {
+        program = 0;
+        const std::wstring file = widen(path), folder = parentOf(file);
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = L"open";
+        info.lpFile = file.c_str();
+        info.lpDirectory = folder.c_str();
+        info.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&info))
+        {
+            program = reinterpret_cast<uintptr_t>(info.hProcess);
+            return true;
+        }
+        error = lastError();
+        return false;
+    }
+
+    void closeProgram(uintptr_t program)
+    {
+        if (!program)
+            return;
+        const HANDLE process = reinterpret_cast<HANDLE>(program);
+        const auto closeWindows = [](HWND window, LPARAM wanted) -> BOOL
+        {
+            DWORD owner = 0;
+            GetWindowThreadProcessId(window, &owner);
+            if (owner == static_cast<DWORD>(wanted) && IsWindowVisible(window))
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            return TRUE;
+        };
+        if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
+            EnumWindows(closeWindows, static_cast<LPARAM>(GetProcessId(process)));
+        CloseHandle(process);
+    }
+
     std::string pickFolder(const std::string &title, const std::string &start)
     {
         return pick(title, start, true);
@@ -275,6 +351,19 @@ namespace LauncherPlatform
     }
 
     void releaseGame(uintptr_t) {}
+
+    bool isRunning(const std::string &) { return false; }
+    std::string runnerAlias(const std::string &, const std::string &, std::string &error)
+    {
+        error = "this mod only runs on Windows";
+        return {};
+    }
+    bool openProgram(const std::string &, std::string &error, uintptr_t &)
+    {
+        error = "this mod only runs on Windows";
+        return false;
+    }
+    void closeProgram(uintptr_t) {}
 
     std::string pickFolder(const std::string &, const std::string &) { return {}; }
     std::string pickFile(const std::string &, const std::string &) { return {}; }

@@ -11,6 +11,7 @@
 #include "rlImGui.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -40,8 +41,15 @@ namespace
         bool fullscreen = false;
         bool keepOpen = false;
         bool debugUi = false;
+        bool useMod = false;
+        std::string modProgram; // the player's own copy of the mod's program
         std::string extraEnv;
     };
+
+    // Mods are never shipped with the port; the player chooses their own copy. Mods made for PCSX2 are separate
+    // programs that edit the running game's memory and look for PCSX2 by program name, so with a mod the game is
+    // started under that name (see EEmem in ps2_memory.cpp).
+    constexpr const char *kModHostName = "pcsx2-qt.exe";
 
     // paraLLEl-GS supersampling: 4 samples and up also doubles the output (high-resolution scanout);
     // the higher counts only smooth edges further. Sizes are this game's 640x448 picture.
@@ -163,6 +171,8 @@ namespace
             else if (key == "fullscreen") s.fullscreen = on;
             else if (key == "keep_open") s.keepOpen = on;
             else if (key == "debug_ui") s.debugUi = on;
+            else if (key == "mod") s.useMod = value == "1";
+            else if (key == "mod_program") s.modProgram = value;
             else if (key == "env")
             {
                 if (!s.extraEnv.empty())
@@ -193,7 +203,9 @@ namespace
             << "stretch_menus=" << s.stretchMenus << "\n"
             << "fullscreen=" << s.fullscreen << "\n"
             << "keep_open=" << s.keepOpen << "\n"
-            << "debug_ui=" << s.debugUi << "\n";
+            << "debug_ui=" << s.debugUi << "\n"
+            << "mod=" << s.useMod << "\n"
+            << "mod_program=" << s.modProgram << "\n";
         std::istringstream extra(s.extraEnv);
         std::string line;
         while (std::getline(extra, line))
@@ -253,18 +265,58 @@ namespace
         return env;
     }
 
-    // Starts the game with these settings; fills status with the outcome and game with the running game.
-    bool play(const Settings &s, std::string &status, uintptr_t &game)
+    // Why the chosen mod cannot be used yet; empty when ready (or no mod is chosen).
+    std::string modProblem(const Settings &s)
+    {
+        if (!s.useMod)
+            return {};
+        if (s.modProgram.empty())
+            return "Choose the mod's program, or turn the mod off.";
+        if (!exists(s.modProgram))
+            return "The mod's program was not found.";
+        std::string extension = utf8Of(pathOf(s.modProgram).extension());
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (extension != ".exe")
+            return "Unzip the mod first, then choose the .exe inside.";
+        return {};
+    }
+
+    // Starts the game with these settings; fills status with the outcome, game with the running game and mod
+    // with the mod program opened for it (0 if none).
+    bool play(const Settings &s, std::string &status, uintptr_t &game, uintptr_t &mod)
     {
         save(s);
         adoptOldMemoryCards(s, memoryCardFolder(s));
         std::string error;
         const std::string log = utf8Of(pathOf(s.gameFile).parent_path() / "ps2x_log.txt");
-        if (LauncherPlatform::launchGame(s.runner, s.gameFile, environmentFor(s), log, error, game))
+        std::string runner = s.runner;
+        if (s.useMod)
+        {
+            error = modProblem(s);
+            // The mod attaches to the first program with this name, so there can only be one.
+            if (error.empty() && LauncherPlatform::isRunning(kModHostName))
+                error = "close PCSX2 (or the game, if it is already running) first, so the mod finds the right one.";
+            if (error.empty())
+                runner = LauncherPlatform::runnerAlias(s.runner, kModHostName, error);
+            // A mod window left from an earlier game stays tied to that game: it can say it is loaded, but
+            // change nothing.
+            if (error.empty() && LauncherPlatform::isRunning(utf8Of(pathOf(s.modProgram).filename())))
+                error = "close the mod window that is already open; it has to be started fresh for each game.";
+            if (error.empty())
+                LauncherPlatform::openProgram(s.modProgram, error, mod);
+            if (!error.empty())
+            {
+                status = "Could not start with the mod: " + error;
+                return false;
+            }
+        }
+        if (LauncherPlatform::launchGame(runner, s.gameFile, environmentFor(s), log, error, game))
         {
             status = "Game started. Its log is in " + log;
             return true;
         }
+        LauncherPlatform::closeProgram(mod);
+        mod = 0;
         status = "Could not start the game: " + error;
         return false;
     }
@@ -348,11 +400,12 @@ int main(int argc, char *argv[])
         if (std::strcmp(argv[i], "--play") == 0)
         {
             std::string status;
-            uintptr_t game = 0;
-            const bool ok = exists(settings.gameFile) && exists(settings.runner) && play(settings, status, game);
+            uintptr_t game = 0, mod = 0;
+            const bool ok = exists(settings.gameFile) && exists(settings.runner) && play(settings, status, game, mod);
             if (ok)
             {
                 LauncherPlatform::waitForGame(game);
+                LauncherPlatform::closeProgram(mod);
                 return 0;
             }
             if (status.empty())
@@ -396,6 +449,7 @@ int main(int argc, char *argv[])
     bool statusIsError = false;
     bool quit = false;
     uintptr_t game = 0; // a game this window started and closes for
+    uintptr_t mod = 0;  // the mod program opened with it
 
     while (!quit && !WindowShouldClose())
     {
@@ -467,6 +521,17 @@ int main(int argc, char *argv[])
                          .c_str());
         }
 
+        heading("Mods");
+        ImGui::Checkbox("Start a mod with the game", &settings.useMod);
+        if (settings.useMod)
+        {
+            ImGui::TextUnformatted("Mod program (.exe)");
+            pathRow("mod", settings.modProgram, false, "Choose the mod's program");
+            hint("For mods that are separate programs made to run beside PCSX2. None are included: use your own copy, "
+                 "and check that its license allows this use. The mod opens with the game; follow its own "
+                 "instructions from there (Alt+Tab if the game is fullscreen).");
+        }
+
         if (ImGui::CollapsingHeader("Advanced"))
         {
             pathRow("runner", settings.runner, false, "Choose ps2EntryRunner");
@@ -484,21 +549,24 @@ int main(int argc, char *argv[])
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
-        const bool ready = exists(settings.gameFile) && exists(settings.runner);
+        const std::string modIssue = modProblem(settings);
+        const bool ready = exists(settings.gameFile) && exists(settings.runner) && modIssue.empty();
         if (!ready)
             ImGui::BeginDisabled();
         if (ImGui::Button("Play", ImVec2(ImGui::GetFontSize() * 7.0f, ImGui::GetFontSize() * 2.2f)))
         {
-            uintptr_t started = 0;
-            statusIsError = !play(settings, status, started);
+            uintptr_t started = 0, startedMod = 0;
+            statusIsError = !play(settings, status, started, startedMod);
             if (!statusIsError && !settings.keepOpen)
             {
                 game = started;
+                mod = startedMod;
                 quit = true;
             }
             else
             {
                 LauncherPlatform::releaseGame(started);
+                LauncherPlatform::releaseGame(startedMod);
             }
         }
         if (!ready)
@@ -514,8 +582,9 @@ int main(int argc, char *argv[])
             quit = true;
         if (!ready)
             ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
-                               exists(settings.gameFile) ? "ps2EntryRunner was not found (see Advanced)."
-                                                         : "Choose the game file to play.");
+                               "%s", !exists(settings.gameFile) ? "Choose the game file to play."
+                                     : !exists(settings.runner) ? "ps2EntryRunner was not found (see Advanced)."
+                                                                : modIssue.c_str());
         if (!status.empty())
             ImGui::TextColored(statusIsError ? ImVec4(1.0f, 0.45f, 0.4f, 1.0f) : ImVec4(0.6f, 0.9f, 0.6f, 1.0f),
                                "%s", status.c_str());
@@ -531,5 +600,6 @@ int main(int argc, char *argv[])
     // Stay running (windowless) until the game exits, so Steam and similar launchers keep their overlay
     // and controller settings for the whole session.
     LauncherPlatform::waitForGame(game);
+    LauncherPlatform::closeProgram(mod);
     return 0;
 }

@@ -252,6 +252,14 @@ static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y,
     return basePage * 2048 + y * strideBytes + x * 4;
 }
 
+// Address of the game's main memory, exported under the name PCSX2 uses, so memory tools and mods made for
+// PCSX2 can find it in this process as well. 0 until the memory exists.
+#if defined(_WIN32)
+extern "C" __declspec(dllexport) uintptr_t EEmem = 0;
+#else
+extern "C" __attribute__((visibility("default"), used)) uintptr_t EEmem = 0;
+#endif
+
 PS2Memory::PS2Memory()
     : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
 {
@@ -264,6 +272,7 @@ PS2Memory::~PS2Memory()
 {
     if (m_rdram)
     {
+        EEmem = 0;
         delete[] m_rdram;
         m_rdram = nullptr;
     }
@@ -354,6 +363,7 @@ bool PS2Memory::initialize(size_t ramSize)
         // Allocate main RAM
         m_rdram = new uint8_t[ramSize];
         std::memset(m_rdram, 0, ramSize);
+        EEmem = reinterpret_cast<uintptr_t>(m_rdram);
 
         // Allocate scratchpad
         m_scratchpad = new uint8_t[PS2_SCRATCHPAD_SIZE];
