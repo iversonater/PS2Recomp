@@ -349,6 +349,8 @@ namespace
     //  - full bodies (rectangles over 256 pixels): cut into blocks of a 64-pixel grid. This follows the
     //    game's own routine (0x33C690): scan the grid, skip empty cells, and take the largest block that
     //    has no empty cell, rounded down to powers of two and kept square or 2:1.
+    // Battle close-ups and duel portraits (several rectangles, up to 512x512) are packed into one texture
+    // whatever their size (0x31B730 -> 0x319B00).
     void scanCharacters(const std::vector<uint8_t> &data, const std::string &file, std::vector<IgbImage> &out)
     {
         for (size_t i = 0; i + 8 <= data.size(); i += 16)
@@ -387,6 +389,8 @@ namespace
                 maxY = std::max(maxY, rc.y + rc.h);
             }
             const uint32_t w = uint32_t(maxX - minX), h = uint32_t(maxY - minY);
+            const bool portrait = count > 1u && w <= 512u && h <= 512u && file.find("D_CHAR") == std::string::npos;
+            const bool whole = !big || portrait || file.find("BTTFAC") != std::string::npos;
             if (!ok || w > 1024 || h > 1024 || (count == 1u && !big))
                 continue;
             std::vector<uint8_t> all(size_t(w) * h, 0);
@@ -421,7 +425,7 @@ namespace
                 out.push_back(std::move(img));
             };
 
-            if (!big)
+            if (whole)
             {
                 uint32_t pw = pow2Up(w), ph = pow2Up(h);
                 ph = std::max(ph, pw / 2u);
