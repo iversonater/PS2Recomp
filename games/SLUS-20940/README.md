@@ -25,6 +25,7 @@ quality-of-life fixes.
 | **Performance** | Fixes so scenes that ran at 20 fps run at the intended 30, no input lag in long lists, and VU1 microcode recompiled to native code. |
 | **Saves** | Memory cards are folders: Documents\PS2Recomp\memcards\SLUS-20940\mc0 (slot 1) and mc1 (slot 2) by default, or any folder chosen in the launcher. PCSX2 saves can be converted with [mymcplus](https://github.com/thestr4ng3r/mymcplus). |
 | **Mods** | The launcher can start your own copy of a PCSX2 memory mod together with the game (Windows). See [Mods](#mods). |
+| **Exit Game** | An extra entry on the main menu, after Load, that closes the game. Needs the paraLLEl-GS renderer (the launcher uses it). |
 | **Launcher** | Resolution, HD textures on/off, Xbox or PlayStation buttons, aspect ratio, menu stretching, fullscreen (F11 while playing), memory card folder, custom texture folder and extra options. Settings are kept in launcher.ini next to it. |
 
 The game itself runs at its original 30 fps; its game speed is tied to the frame rate, so there is no 60 fps mode.
@@ -36,6 +37,8 @@ The game itself runs at its original 30 fps; its game speed is tied to the frame
 | `recomp/config.toml` | PS2Recomp configuration for SLUS-20940: SDK function bindings, stubs and instruction patches. Edit the three paths at the top. |
 | `recomp/functions.csv` | Function boundaries (addresses only, from analysis of the executable), so you do not need Ghidra. |
 | `runner/zz_override_SLUS_20940.cpp` | Game-specific runtime hooks (widescreen projection patches and similar). Copied into the generated runner. |
+| `runner/zz_exit_menu_SLUS_20940.cpp`, `runner/zz_exit_label.inc` | The Exit Game entry on the main menu and its lettering. Copied into the generated runner. |
+| `tools/make_exit_label.py` | Draws that lettering from any serif font (only needed to change it). |
 | `tools/vu1rec/` | `genvu3`, which recompiles the game's VU1 microcode into C++ (`build.cmd` builds it). |
 | `../../tools/text_glyphs/` | Builds the HD letter table from texture dumps (only needed to extend text coverage). |
 
@@ -104,7 +107,7 @@ generated code never ends up in a commit), plus the game hooks:
 
 ```powershell
 Copy-Item C:\path\to\recomp-output\* ps2xRuntime\src\runner\
-Copy-Item games\SLUS-20940\runner\zz_override_SLUS_20940.cpp ps2xRuntime\src\runner\
+Copy-Item games\SLUS-20940\runner\* ps2xRuntime\src\runner\
 ```
 
 ### 4. Recompile the VU1 microcode

@@ -6,6 +6,7 @@
 #include "runtime/ps2_memory.h"
 #include "runtime/gs/gs_text_glyphs.h"
 #include "runtime/gs/gs_texture_hash.h"
+#include "runtime/gs/gs_texture_patch.h"
 #include "gs_shadow_vram.h"
 
 #if PS2X_HAS_PARALLEL_GS
@@ -91,10 +92,11 @@ namespace
         {
             const GSTexHash::Name name = GSTexHash::computeFromRegs(m_vram.data(), rawTex0, desc.texa.bits);
             auto file = m_files.find(name);
-            static const std::string kComposed = "(HD text built by letter)";
-            const bool composed = file == m_files.end() && m_text.loaded() && queueText(name, rawTex0, desc);
-            const std::string &source = file != m_files.end() ? file->second : kComposed;
-            if (file == m_files.end() && !composed)
+            static const std::string kComposed = "(HD text built by letter)", kPatched = "(the game's own, patched)";
+            const GSTexPatch::Patch *patch = GSTexPatch::find(name.texHash);
+            const bool composed = file == m_files.end() && !patch && m_text.loaded() && queueText(name, rawTex0, desc);
+            const std::string &source = file != m_files.end() ? file->second : patch ? kPatched : kComposed;
+            if (file == m_files.end() && !patch && !composed)
             {
                 // Not replaced: dump it, if dumping (only on paraLLEl-GS's cache misses, so cheap).
                 GSTexHash::dumpFromRegs(m_vram.data(), rawTex0, desc.texa.bits);
@@ -110,7 +112,12 @@ namespace
             {
                 if (m_requested.insert(name).second)
                 {
-                    m_requests.push_back({name, file->second, {}, 0u, 0u});
+                    Request request{name, file != m_files.end() ? file->second : std::string(), {}, 0u, 0u, patch};
+                    // A patch can fall back on the game's own pixels, which are only readable now.
+                    if (patch)
+                        GSTexHash::decodeFromRegs(m_vram.data(), rawTex0, desc.texa.bits, request.rgba,
+                                                  request.width, request.height);
+                    m_requests.push_back(std::move(request));
                     m_wake.notify_one();
                 }
                 pending = true;
@@ -135,8 +142,9 @@ namespace
         {
             GSTexHash::Name name;
             std::string path;
-            std::vector<uint32_t> rgba; // set for a message to build by letter (no path)
+            std::vector<uint32_t> rgba; // the game's own pixels, for a message to build by letter or a patch
             uint32_t width, height;
+            const GSTexPatch::Patch *patch = nullptr;
         };
 
         // A message texture the pack does not name: queue it to be built from HD letters. True when it is
@@ -176,7 +184,15 @@ namespace
                     m_requests.pop_front();
                 }
                 GSTexHash::LoadedTexture texture;
-                if (!request.rgba.empty())
+                if (request.patch)
+                {
+                    if (request.path.empty() || !GSTexHash::loadReplacement(request.path, texture) ||
+                        !GSTexPatch::toRgba8(texture))
+                        texture = GSTexPatch::doubled(request.rgba, request.width, request.height);
+                    if (texture.width != 0u)
+                        (*request.patch)(texture);
+                }
+                else if (!request.rgba.empty())
                 {
                     uint32_t unknown = 0;
                     if (!m_text.compose(request.rgba, request.width, request.height, texture, unknown))
@@ -368,10 +384,11 @@ namespace
             std::fprintf(stderr, "[gs:parallel] paraLLEl-GS ready on %s, SSAA x%u\n",
                          m_device->get_gpu_properties().deviceName, static_cast<uint32_t>(m_ssaa));
             const char *dir = std::getenv("PS2X_TEX_REPLACE_DIR");
-            if ((dir && *dir) || GSTexHash::dumpEnabled())
+            if ((dir && *dir) || GSTexHash::dumpEnabled() || GSTexPatch::any())
             {
                 m_replacer = std::make_unique<Replacer>(*m_device, m_shadow, dir ? dir : "");
                 m_iface.set_texture_replacement_hook(m_replacer.get());
+                GSTexPatch::setActive(true);
             }
             return true;
         }

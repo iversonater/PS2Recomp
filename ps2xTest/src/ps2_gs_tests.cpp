@@ -8,6 +8,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/gs/gs_texture_patch.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/gs/ps2_gs_psmt4.h"
@@ -6361,6 +6362,29 @@ void register_ps2_gs_tests()
             }
             t.IsTrue(pattern2Ok,
                      "second T4HL transfer to a different DBP should be byte-correct, proving the discarded excess bytes from the first transfer did not leak into subsequent transfer state");
+        });
+
+        tc.Run("texture patches unpack DXT5 images and double plain ones", [](TestCase &t)
+        {
+            // One DXT5 block: alpha 0x80 except the first pixel (0); red, with the second pixel blue.
+            GSTexHash::LoadedTexture image;
+            image.width = image.height = 4u;
+            image.format = GSTexHash::LoadedTexture::Format::BC3;
+            image.data = {0x80, 0x00, 0x01, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x1F, 0x00, 0x04, 0, 0, 0};
+            t.IsTrue(GSTexPatch::toRgba8(image), "a DXT5 image should unpack");
+            t.Equals(image.data.size(), size_t(64), "it should become 4x4 RGBA");
+            const std::vector<uint8_t> first(image.data.begin(), image.data.begin() + 12);
+            t.IsTrue(first == std::vector<uint8_t>({255, 0, 0, 0, 0, 0, 255, 0x80, 255, 0, 0, 0x80}),
+                     "colours and alpha should follow the block's indices");
+
+            const GSTexHash::LoadedTexture twice = GSTexPatch::doubled({0x80000000u, 0x80000064u}, 2u, 1u);
+            t.IsTrue(twice.width == 4u && twice.height == 2u, "both sides should double");
+            t.IsTrue(twice.data[0] == 0 && twice.data[4] == 25 && twice.data[8] == 75 && twice.data[12] == 100 &&
+                         twice.data[3] == 0x80,
+                     "new pixels should blend their neighbours 3:1");
+
+            image.format = GSTexHash::LoadedTexture::Format::BC7;
+            t.IsFalse(GSTexPatch::toRgba8(image), "BC7 is not unpacked");
         });
     });
 }
