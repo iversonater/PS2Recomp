@@ -69,6 +69,9 @@ namespace
     constexpr uint32_t kMaskedBodyPc = 0x00160360u;
     constexpr uint32_t kMaskedDonePc = 0x00160370u;
     constexpr uint32_t kMaskedHandlerPc = 0x00160380u;
+    constexpr uint32_t kEqualMainPc = 0x00160390u;
+    constexpr uint32_t kEqualMainTailPc = 0x001603A0u;
+    constexpr uint32_t kEqualOtherPc = 0x001603B0u;
     constexpr uint32_t kEventWaitPc = 0x00160400u;
     constexpr uint32_t kEventResumePc = 0x00160410u;
     constexpr uint32_t kEventProducerPc = 0x00160420u;
@@ -288,6 +291,42 @@ namespace
     void schedulerMaskedDone(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_dispatchTrace.push_back(5);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    // Starts a thread of its own priority, then works for longer than a time slice.
+    void schedulerEqualMain(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_dispatchTrace.push_back(1);
+        EeScheduler &scheduler = runtime->eeScheduler();
+        int oldPriority = 0;
+        scheduler.changePriority(0, 1, false, oldPriority);
+        EeThreadCreateParams other{};
+        other.entry = kEqualOtherPc;
+        other.stack = 0x130000u;
+        other.stackSize = 0x1000u;
+        other.priority = 1;
+        ctx->pc = kEqualMainTailPc;
+        scheduler.startThread(scheduler.createThread(other), 0u, *ctx, false);
+        for (int i = 0; i < 8; ++i)
+        {
+            if (runtime->eeCheckpointDue(20000u))
+            {
+                return;
+            }
+        }
+    }
+
+    void schedulerEqualMainTail(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_dispatchTrace.push_back(2);
+        ctx->pc = 0u;
+    }
+
+    void schedulerEqualOther(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_dispatchTrace.push_back(3);
         ctx->pc = 0u;
         runtime->requestStop();
     }
@@ -717,6 +756,23 @@ void register_ps2_runtime_interrupt_tests()
 
             const std::vector<int> expected{1, 2, 3, 4, 5};
             t.IsTrue(g_dispatchTrace == expected, "the waiter must not run in the middle of the handler");
+        });
+
+        tc.Run("a thread is not cut off by another of its own priority", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(kEqualMainPc, schedulerEqualMain);
+            env.runtime.registerFunction(kEqualMainTailPc, schedulerEqualMainTail);
+            env.runtime.registerFunction(kEqualOtherPc, schedulerEqualOther);
+
+            g_dispatchTrace.clear();
+            R5900Context mainContext{};
+            mainContext.pc = kEqualMainPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            const std::vector<int> expected{1, 2, 3};
+            t.IsTrue(g_dispatchTrace == expected, "the EE has no time slices between equal priorities");
         });
 
         tc.Run("DI holds an IRQ until EI", [](TestCase &t)

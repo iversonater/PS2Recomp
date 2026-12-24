@@ -460,7 +460,16 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     {
         return false; // the slice ends once the handler returns or the thread does EI
     }
-    if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+    // The EE kernel has no time slices: a thread keeps the CPU from others of its own priority until it waits
+    // or rotates the queue. Capsule Monster Coliseum raises its threads to priority 1, the main thread's own,
+    // around shared data, which is only safe under that rule. PS2X_EE_TIME_SLICE=1 shares the CPU between equals.
+    static const bool shareWithEquals = []
+    {
+        const char *v = std::getenv("PS2X_EE_TIME_SLICE");
+        return v && v[0] == '1';
+    }();
+    const int yieldTo = running == nullptr ? -1 : running->currentPriority - (shareWithEquals ? 0 : 1);
+    if (yieldTo >= 0 && hasReadyAtOrAbovePriority(yieldTo))
     {
         m_rescheduleRequested = true;
         m_timeSliceExpired = true;
