@@ -22,6 +22,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_display_aspect.h"
 
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 
@@ -128,6 +129,60 @@ namespace
         std::memcpy(rdram + rightAddress, &toRight, 4);
     }
 
+    // Freeze in battle cutscenes (black screen, music still playing). When a scene object is deleted,
+    // 0x2ADB90 empties its slot in the object table and queues the rest of the delete for the loader
+    // thread, whose job (0x33BE70, type 1) empties the same slot again. The battle script puts the next
+    // battlefield in slot 0 as soon as it sees the slot empty; if the queued job runs after that, it wipes
+    // the new battlefield's entry and the script waits for it forever. When the slot already holds another
+    // object, point the job at an empty slot, so the second clear touches nothing. (The job uses the slot
+    // number only for that clear and for dropping effects attached to the slot.)
+    constexpr uint32_t kLoaderJobFunc = 0x0033BE70u;
+    constexpr uint32_t kSceneManagerPointer = 0x004869B0u;
+    constexpr uint32_t kSceneSlots = 0x6E00u;
+    constexpr uint32_t kSceneSlotCount = 0x100u;
+
+    PS2Runtime::RecompiledFunction g_slus20940OrigLoaderJob = nullptr;
+
+    void slus20940KeepReusedSceneSlot(uint8_t *rdram, uint32_t message)
+    {
+        const auto valid = [](uint32_t address)
+        { return address >= 0x00100000u && address < 0x01FF0000u && (address & 3u) == 0u; };
+        const auto read = [rdram](uint32_t address)
+        {
+            uint32_t value = 0;
+            std::memcpy(&value, rdram + address, 4);
+            return value;
+        };
+        if (!valid(message) || rdram[message] != 1u)
+            return;
+        const uint32_t job = read(message + 4u), manager = read(kSceneManagerPointer);
+        if (!valid(job) || !valid(manager))
+            return;
+        const uint32_t object = read(job), slot = read(job + 4u);
+        if (slot >= kSceneSlotCount)
+            return;
+        const uint32_t table = manager + kSceneSlots, current = read(table + slot * 4u);
+        if (current == 0u || current == object)
+            return;
+        for (uint32_t spare = kSceneSlotCount; spare-- > 0u;)
+        {
+            if (read(table + spare * 4u) != 0u)
+                continue;
+            std::memcpy(rdram + job + 4u, &spare, 4);
+            std::fprintf(stderr, "[SLUS_209.40] late delete of object 0x%08x: kept slot %u, now 0x%08x\n",
+                         object, slot, current);
+            return;
+        }
+    }
+
+    void slus20940LoaderJob(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // Resumes inside the job come back at a later pc; only look at a job that is starting.
+        if (ctx->pc == kLoaderJobFunc)
+            slus20940KeepReusedSceneSlot(rdram, GPR_U32(ctx, 5));
+        g_slus20940OrigLoaderJob(rdram, ctx, runtime);
+    }
+
     void applySlus20940(PS2Runtime &runtime)
     {
         uint8_t *rdram = runtime.memory().getRDRAM();
@@ -151,6 +206,11 @@ namespace
         runtime.replaceFunction(kEndOfHeapFunc, &slus20940EndOfHeap);
         runtime.replaceFunction(kSifFreeSysMemoryFunc, &slus20940SifFree);
         runtime.replaceFunction(kSifFreeIopHeapFunc, &slus20940SifFree);
+        g_slus20940OrigLoaderJob = runtime.lookupFunction(kLoaderJobFunc);
+        if (g_slus20940OrigLoaderJob)
+        {
+            runtime.replaceFunction(kLoaderJobFunc, &slus20940LoaderJob);
+        }
         PS2Aspect::setVblankHook(&slus20940Widescreen2d);
 
         std::cerr << "[SLUS_209.40] game sbrk from 0x" << std::hex << kOriginalHeapStart
