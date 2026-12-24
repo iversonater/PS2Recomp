@@ -26,9 +26,9 @@ quality-of-life fixes.
 | **Saves** | Memory cards are folders: Documents\PS2Recomp\memcards\SLUS-20940\mc0 (slot 1) and mc1 (slot 2) by default, or any folder chosen in the launcher. PCSX2 saves can be converted with [mymcplus](https://github.com/thestr4ng3r/mymcplus). |
 | **Mods** | The launcher can start your own copy of a PCSX2 memory mod together with the game (Windows). See [Mods](#mods). |
 | **Exit Game** | An extra entry on the main menu, after Load, that closes the game. Needs the paraLLEl-GS renderer (the launcher uses it). |
-| **Launcher** | Resolution, HD textures on/off, Xbox or PlayStation buttons, aspect ratio, menu stretching, fullscreen (F11 while playing), memory card folder, custom texture folder and extra options. Settings are kept in launcher.ini next to it. |
+| **Launcher** | Resolution, HD textures on/off, Xbox or PlayStation buttons, aspect ratio, menu stretching, fullscreen (F11 while playing), skipping repeated frames, memory card folder, custom texture folder and extra options. Settings are kept in launcher.ini next to it. |
 
-The game itself runs at its original 30 fps; its game speed is tied to the frame rate, so there is no 60 fps mode.
+The game itself runs at its original 30 fps; its game speed is tied to the frame rate, so there is no 60 fps mode. Each picture is normally shown twice (60 refreshes a second). If you use a separate frame generation program, turn on *Skip repeated frames* in the launcher so it sees only the real frames.
 
 ## What is in this folder
 

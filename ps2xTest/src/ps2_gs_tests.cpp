@@ -13,6 +13,7 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
+#include "runtime/ps2_present_pacing.h"
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 
@@ -6385,6 +6386,22 @@ void register_ps2_gs_tests()
 
             image.format = GSTexHash::LoadedTexture::Format::BC7;
             t.IsFalse(GSTexPatch::toRgba8(image), "BC7 is not unpacked");
+        });
+
+        tc.Run("skipping repeated frames shows each picture once and still scenes normally", [](TestCase &t)
+        {
+            PresentPacing pacing;
+            t.IsTrue(pacing.shouldPresent(false, false, 1000), "the first frame is always shown");
+            uint32_t shown = 0u;
+            for (int64_t vblank = 1; vblank <= 60; ++vblank) // one second, a new picture every other vblank
+                shown += pacing.shouldPresent(vblank % 2 == 0, false, 1000 + vblank * 1000 / 60) ? 1u : 0u;
+            t.Equals(shown, 30u, "only the 30 new pictures should be shown");
+            t.IsFalse(pacing.shouldPresent(false, false, 2016), "a repeat is skipped");
+            t.IsTrue(pacing.shouldPresent(false, true, 2017), "a changed window is drawn anyway");
+            t.IsFalse(pacing.shouldPresent(false, false, 2000 + PresentPacing::kStillMs - 1), "the scene is not still yet");
+            t.IsTrue(pacing.shouldPresent(false, false, 2000 + PresentPacing::kStillMs), "a still scene refreshes normally");
+            t.IsTrue(pacing.shouldPresent(true, false, 2300), "a new picture is shown at once");
+            t.IsFalse(pacing.shouldPresent(false, false, 2310), "and its repeat is skipped again");
         });
     });
 }

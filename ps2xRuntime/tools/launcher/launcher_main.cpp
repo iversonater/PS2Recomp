@@ -2,7 +2,8 @@
 //
 // Settings are kept in launcher.ini next to the launcher and passed to the game as environment variables:
 // resolution (PS2X_GS_SSAA, PS2X_GS_SCANOUT), HD texture pack and button icons (PS2X_TEX_REPLACE_DIR / _SKIP), aspect ratio
-// (PS2X_ASPECT, PS2X_ASPECT_MENUS) and fullscreen (PS2X_FULLSCREEN), plus any extra variables typed in.
+// (PS2X_ASPECT, PS2X_ASPECT_MENUS), fullscreen (PS2X_FULLSCREEN) and skipping repeated frames
+// (PS2X_SKIP_REPEATED_FRAMES), plus any extra variables typed in.
 
 #include "launcher_platform.h"
 
@@ -39,6 +40,7 @@ namespace
         int aspect = 0; // index into kAspects
         bool stretchMenus = false;
         bool fullscreen = false;
+        bool skipRepeats = false; // for frame generation programs
         bool keepOpen = false;
         bool debugUi = false;
         bool useMod = false;
@@ -169,6 +171,7 @@ namespace
             else if (key == "aspect") s.aspect = std::clamp(std::atoi(value.c_str()), 0, 3);
             else if (key == "stretch_menus") s.stretchMenus = on;
             else if (key == "fullscreen") s.fullscreen = on;
+            else if (key == "skip_repeated_frames") s.skipRepeats = on;
             else if (key == "keep_open") s.keepOpen = on;
             else if (key == "debug_ui") s.debugUi = on;
             else if (key == "mod") s.useMod = value == "1";
@@ -202,6 +205,7 @@ namespace
             << "aspect=" << s.aspect << "\n"
             << "stretch_menus=" << s.stretchMenus << "\n"
             << "fullscreen=" << s.fullscreen << "\n"
+            << "skip_repeated_frames=" << s.skipRepeats << "\n"
             << "keep_open=" << s.keepOpen << "\n"
             << "debug_ui=" << s.debugUi << "\n"
             << "mod=" << s.useMod << "\n"
@@ -224,6 +228,7 @@ namespace
             {"PS2X_ASPECT", kAspectValues[s.aspect]},
             {"PS2X_ASPECT_MENUS", s.stretchMenus ? "stretch" : "4:3"},
             {"PS2X_FULLSCREEN", s.fullscreen ? "1" : "0"},
+            {"PS2X_SKIP_REPEATED_FRAMES", s.skipRepeats ? "1" : "0"},
             {"PS2X_DEBUG_UI", s.debugUi ? "1" : "0"},
         };
 
@@ -423,8 +428,9 @@ int main(int argc, char *argv[])
     {
         // A system UI font at the display's scale; ImGui's built-in font if none is found.
         const float scale = std::max(1.0f, GetWindowScaleDPI().x);
-        const int width = static_cast<int>(700 * scale), height = static_cast<int>(740 * scale);
-        if (scale > 1.0f && width < GetMonitorWidth(GetCurrentMonitor()) && height < GetMonitorHeight(GetCurrentMonitor()))
+        const int width = static_cast<int>(700 * scale), height = static_cast<int>(850 * scale);
+        // Tall enough for every section with Play in view; smaller screens keep the opening size and scroll.
+        if (width < GetMonitorWidth(GetCurrentMonitor()) && height < GetMonitorHeight(GetCurrentMonitor()))
             SetWindowSize(width, height);
         rlImGuiBeginInitImGui();
         ImGui::StyleColorsDark();
@@ -507,6 +513,10 @@ int main(int argc, char *argv[])
         ImGui::Checkbox("Fullscreen", &settings.fullscreen);
         ImGui::SameLine();
         ImGui::TextDisabled("(F11 switches while playing)");
+        ImGui::Checkbox("Skip repeated frames (for frame generation programs)", &settings.skipRepeats);
+        if (settings.skipRepeats)
+            hint("The game draws 30 pictures a second and normally shows each one twice. Programs that add frames, "
+                 "such as Lossless Scaling, work better without the repeats. Leave this off otherwise.");
 
         heading("Memory cards");
         ImGui::TextUnformatted("Save folder (leave empty for the default)");

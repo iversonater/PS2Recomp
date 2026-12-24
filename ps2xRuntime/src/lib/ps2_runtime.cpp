@@ -1,5 +1,6 @@
 #include "runtime/gs/gs_parallel.h"
 #include "runtime/ps2_display_aspect.h"
+#include "runtime/ps2_present_pacing.h"
 #include "ps2_runtime.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
@@ -386,8 +387,23 @@ namespace
     }
 }
 
-static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
+static bool skipRepeatedFrames()
 {
+    static const bool s_skip = []
+    {
+        const char *v = std::getenv("PS2X_SKIP_REPEATED_FRAMES");
+        return v && std::atoi(v) != 0 && GSParallel::enabled();
+    }();
+    return s_skip;
+}
+
+// Frames given to the window since the last [perf] line.
+static uint32_t s_presentedFrames = 0u;
+
+// changed is only worked out while skipping repeated frames (GPU renderer); otherwise it is always true.
+static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight, bool &changed)
+{
+    changed = true;
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
     static bool s_hasLatchedInitialFrame = false;
     static uint32_t s_lastDisplayFbp = std::numeric_limits<uint32_t>::max();
@@ -414,11 +430,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         {
             static auto s_lastReport = std::chrono::steady_clock::now();
             static uint64_t s_lastTick = currentTick;
-            static uint32_t s_hostFrames = 0u;
             static uint64_t s_lastUnderruns = 0u;
             static uint64_t s_lastAudioDrops = 0u;
             static uint64_t s_lastPushed = 0u;
-            ++s_hostFrames;
             const auto now = std::chrono::steady_clock::now();
             const double elapsed = std::chrono::duration<double>(now - s_lastReport).count();
             if (elapsed >= 5.0)
@@ -430,7 +444,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                              "[perf] vsync=%llu guest_vps=%.1f host_fps=%.1f black_frames=%u last_black(tick=%llu dispfbp=0x%x srcfbp=0x%x) audio_rate=%.0f audio_underruns=+%llu audio_dropped_frames=+%llu\n",
                              static_cast<unsigned long long>(currentTick),
                              static_cast<double>(currentTick - s_lastTick) / elapsed,
-                             static_cast<double>(s_hostFrames) / elapsed,
+                             static_cast<double>(s_presentedFrames) / elapsed,
                              s_blackFrames,
                              static_cast<unsigned long long>(s_lastBlackTick),
                              s_lastBlackDisplayFbp,
@@ -440,7 +454,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                              static_cast<unsigned long long>(audioDrops - s_lastAudioDrops));
                 s_lastReport = now;
                 s_lastTick = currentTick;
-                s_hostFrames = 0u;
+                s_presentedFrames = 0u;
                 s_blackFrames = 0u;
                 s_lastUnderruns = underruns;
                 s_lastAudioDrops = audioDrops;
@@ -448,6 +462,29 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             }
         }
     }
+    static std::vector<uint8_t> s_gpuFrame;
+    static uint64_t s_gpuSerial = 0u;
+    // Takes the GPU renderer's latest frame. While skipping repeats it also compares it with the one before:
+    // the renderer hands over a frame every vblank, whether or not the game drew a new picture.
+    const auto takeGpuFrame = [&changed](uint32_t &gpuWidth, uint32_t &gpuHeight)
+    {
+        if (!skipRepeatedFrames())
+            return GSParallel::latestFrame(s_gpuFrame, gpuWidth, gpuHeight, s_gpuSerial);
+        static std::vector<uint8_t> s_nextFrame;
+        static uint32_t s_gpuWidth = 0u, s_gpuHeight = 0u;
+        const uint64_t before = s_gpuSerial;
+        if (!GSParallel::latestFrame(s_nextFrame, gpuWidth, gpuHeight, s_gpuSerial))
+            return false;
+        changed = false;
+        if (s_gpuSerial != before)
+        {
+            changed = gpuWidth != s_gpuWidth || gpuHeight != s_gpuHeight || s_nextFrame != s_gpuFrame;
+            s_gpuFrame.swap(s_nextFrame);
+            s_gpuWidth = gpuWidth;
+            s_gpuHeight = gpuHeight;
+        }
+        return true;
+    };
     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
     if (needsLatch)
     {
@@ -459,6 +496,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     {
         outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
         outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+        if (skipRepeatedFrames())
+            changed = false;
         return;
     }
 
@@ -518,18 +557,16 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     // GPU renderer: show its latest scanout instead (the CPU frame above still drives the fps counter).
     if (GSParallel::enabled())
     {
-        static std::vector<uint8_t> s_gpuFrame;
-        static uint64_t s_gpuSerial = 0u;
         uint32_t gpuWidth = 0u, gpuHeight = 0u;
         const uint64_t lastSerial = s_gpuSerial;
-        if (GSParallel::latestFrame(s_gpuFrame, gpuWidth, gpuHeight, s_gpuSerial) && gpuWidth != 0u && gpuHeight != 0u)
+        if (takeGpuFrame(gpuWidth, gpuHeight) && gpuWidth != 0u && gpuHeight != 0u)
         {
             if (gpuWidth > static_cast<uint32_t>(FB_WIDTH) || gpuHeight > static_cast<uint32_t>(FB_HEIGHT))
             {
-                if (s_gpuSerial == lastSerial && s_hasUploadedFrame &&
+                if ((s_gpuSerial == lastSerial || !changed) && s_hasUploadedFrame &&
                     static_cast<uint32_t>(tex.width) == gpuWidth && static_cast<uint32_t>(tex.height) == gpuHeight)
                 {
-                    // No new frame since the last refresh: the texture already holds it.
+                    // No new picture since the last refresh: the texture already holds it.
                     outWidth = s_lastWidth;
                     outHeight = s_lastHeight;
                     return;
@@ -2735,6 +2772,9 @@ void main()
     };
 
     uint64_t tick = 0;
+    PresentPacing presentPacing;
+    if (skipRepeatedFrames())
+        std::fprintf(stderr, "[present] repeated frames are skipped\n");
 #if defined(_WIN32)
     // Controller input does not count as activity for Windows, so ask it not to turn the screen off or sleep
     // while the game is showing. On its own thread because this loop is paused while the window is minimized;
@@ -2792,12 +2832,43 @@ void main()
         checkFreeze();
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
-        UploadFrame(frameTex, this, presentWidth, presentHeight);
+        bool frameChanged = true;
+        UploadFrame(frameTex, this, presentWidth, presentHeight, frameChanged);
 
 #if !defined(PLATFORM_VITA)
         if (IsKeyPressed(KEY_F11))
             ToggleBorderlessWindowed();
 #endif
+        if (skipRepeatedFrames())
+        {
+            static int s_width = 0, s_height = 0;
+            static bool s_focused = false;
+            static float s_aspect = 0.0f;
+            const int width = GetScreenWidth(), height = GetScreenHeight();
+            const bool focused = IsWindowFocused();
+            const float shape = PS2Aspect::presentAspect();
+            const bool windowChanged = width != s_width || height != s_height || focused != s_focused || shape != s_aspect;
+            s_width = width;
+            s_height = height;
+            s_focused = focused;
+            s_aspect = shape;
+            const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (!presentPacing.shouldPresent(frameChanged, windowChanged || m_debugUiInitialized, nowMs))
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                PollInputEvents();
+                // Every poll clears a close request, so look at it straight away.
+                if (WindowShouldClose())
+                {
+                    std::cerr << "[run] window closed" << std::endl;
+                    requestStop();
+                    break;
+                }
+                continue;
+            }
+        }
+        ++s_presentedFrames;
         BeginDrawing();
         ClearBackground(BLACK);
         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
