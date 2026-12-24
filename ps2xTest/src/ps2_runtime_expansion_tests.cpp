@@ -195,6 +195,12 @@ namespace
     constexpr uint32_t kMpegNoDuplicateProducerPc = 0x00125050u;
     constexpr uint32_t kMpegNoDuplicateHandle = 0x00124000u;
     constexpr uint32_t kMpegNoDuplicateImage = 0x00131000u;
+    std::atomic<uint32_t> gMpegSelfFeedStage{0u};
+    constexpr uint32_t kMpegSelfFeedMainPc = 0x00125060u;
+    constexpr uint32_t kMpegSelfFeedResumePc = 0x00125070u;
+    constexpr uint32_t kMpegSelfFeedWatchdogPc = 0x00125080u;
+    constexpr uint32_t kMpegSelfFeedTimeoutPc = 0x00125090u;
+    constexpr uint32_t kMpegSelfFeedData = 0x00124100u;
     constexpr uint32_t kIpuInitMainPc = 0x00125100u;
     constexpr uint32_t kIpuInitResumePc = 0x00125104u;
     constexpr uint32_t kIpuSetD4Pc = 0x00126428u;
@@ -270,6 +276,42 @@ namespace
     void testMpegNoDuplicateResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         gMpegNoDuplicateStage.store(3u, std::memory_order_release);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void testMpegSelfFeedMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // Takes the queued picture, supplies data that yields none, then asks for another.
+        setRegU32(*ctx, 4, kMpegNoDuplicateHandle);
+        setRegU32(*ctx, 5, kMpegNoDuplicateImage);
+        ps2_stubs::sceMpegGetPicture(rdram, ctx, runtime);
+
+        setRegU32(*ctx, 5, kMpegSelfFeedData);
+        setRegU32(*ctx, 6, 16u);
+        ps2_stubs::sceMpegAddBs(rdram, ctx, runtime);
+
+        setRegU32(*ctx, 5, kMpegNoDuplicateImage);
+        ctx->pc = kMpegSelfFeedResumePc;
+        ps2_stubs::sceMpegGetPicture(rdram, ctx, runtime);
+    }
+
+    void testMpegSelfFeedResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gMpegSelfFeedStage.store(::getRegU32(ctx, 2) == 0u ? 1u : 2u, std::memory_order_release);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void testMpegSelfFeedWatchdog(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = kMpegSelfFeedTimeoutPc;
+        runtime->eeScheduler().waitVSync(runtime->eeScheduler().currentVSyncTick() + 30u, 0, {});
+    }
+
+    void testMpegSelfFeedTimeout(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gMpegSelfFeedStage.store(99u, std::memory_order_release);
         ctx->pc = 0u;
         runtime->requestStop();
     }
@@ -832,6 +874,36 @@ void register_ps2_runtime_expansion_tests()
                      "EOF should resume the blocked GetPicture continuation");
             t.Equals(Ps2FastRead32(rdram.data(), kMpegNoDuplicateHandle + 0x08u), 1u,
                      "only the injected decoder frame should be counted as served");
+        });
+
+        tc.Run("sceMpegGetPicture does not block the thread that feeds the stream", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            ps2_stubs::notifyMpegCdStreamStart();
+            ps2_stubs::enqueueMpegDecodedFrameForTesting(kMpegNoDuplicateHandle);
+            runtime.registerFunction(kMpegSelfFeedMainPc, testMpegSelfFeedMain);
+            runtime.registerFunction(kMpegSelfFeedResumePc, testMpegSelfFeedResume);
+            runtime.registerFunction(kMpegSelfFeedWatchdogPc, testMpegSelfFeedWatchdog);
+            runtime.registerFunction(kMpegSelfFeedTimeoutPc, testMpegSelfFeedTimeout);
+            gMpegSelfFeedStage.store(0u, std::memory_order_release);
+
+            R5900Context mainContext{};
+            mainContext.pc = kMpegSelfFeedMainPc;
+            EeScheduler &ee = runtime.eeScheduler();
+            ee.reset(rdram.data(), mainContext);
+            const int watchdogId = ee.createThread(EeThreadCreateParams{
+                0u, kMpegSelfFeedWatchdogPc, 0u, 0u, 0u, 10, 0u});
+            t.IsTrue(watchdogId > 1, "watchdog guest thread should be created");
+            t.Equals(ee.startThread(watchdogId, 0u, mainContext, false), 0,
+                     "watchdog guest thread should become ready");
+            ee.run();
+
+            t.Equals(gMpegSelfFeedStage.load(std::memory_order_acquire), 1u,
+                     "a starved GetPicture should return to its own feeder instead of waiting forever");
+            t.Equals(Ps2FastRead32(rdram.data(), kMpegNoDuplicateHandle + 0x08u), 1u,
+                     "the repeated picture should not be counted as a new one");
         });
 
         tc.Run("sceSdRemote isolates voice transfers from block streaming state", [](TestCase &t)

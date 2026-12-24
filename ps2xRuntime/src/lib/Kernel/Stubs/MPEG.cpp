@@ -512,6 +512,8 @@ namespace ps2_stubs
             uint64_t presentationEndTickQ32 = std::numeric_limits<uint64_t>::max();
             int64_t firstPresentedPts90k = -1;
             uint64_t ptsPresentationBaseTickQ32 = 0u;
+            // Guest thread that last supplied stream data (0 = none yet).
+            int feederThreadId = 0;
         };
 
         struct MpegStreamCallbackEvent
@@ -1405,6 +1407,14 @@ namespace ps2_stubs
             }
         }
 
+        void noteMpegFeeder(MpegPlaybackState &playback, PS2Runtime *runtime)
+        {
+            if (runtime)
+            {
+                playback.feederThreadId = runtime->eeScheduler().currentThreadId();
+            }
+        }
+
         bool mpegDemuxBackpressured(const MpegPlaybackState &playback)
         {
             // Let EOF finalization drain any tail that is already in the guest
@@ -2028,6 +2038,7 @@ namespace ps2_stubs
                 feedElementaryStream(playback, src, chunk);
                 copied += chunk;
             }
+            noteMpegFeeder(playback, runtime);
             wakePictureWaiter = playback.decodedFrames.size() != framesBefore || playback.streamEnded || playback.decoderFailed;
         }
 
@@ -2234,6 +2245,7 @@ namespace ps2_stubs
                 consumed = appendGuestBytes(mpegAddr, playback, rdram, dataAddr, byteCount, callbackEvents);
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
             }
+            noteMpegFeeder(playback, runtime);
             decodedCount = playback.decodedFrames.size();
             traceIdx = g_mpeg_stub_state.demuxPssTraceCount++;
         }
@@ -2334,6 +2346,7 @@ namespace ps2_stubs
                     callbackEvents);
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
             }
+            noteMpegFeeder(playback, runtime);
             decodedCount = playback.decodedFrames.size();
             traceIdx = g_mpeg_stub_state.demuxRingTraceCount++;
         }
@@ -2423,7 +2436,7 @@ namespace ps2_stubs
         setReturnU32(ctx, getPlaybackState(mpegAddr).decodeMode);
     }
 
-    void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    static void getMpegPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool repeatIfStarved)
     {
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t imageAddr = getRegU32(ctx, 5);
@@ -2435,7 +2448,8 @@ namespace ps2_stubs
         {
             std::unique_lock<std::mutex> lock(g_mpeg_stub_mutex);
             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
-            if (playback.decodedFrames.empty() &&
+            if (!repeatIfStarved &&
+                playback.decodedFrames.empty() &&
                 !g_mpeg_stub_state.currentCdStreamEofSeen &&
                 !playback.streamEnded &&
                 !playback.decoderFailed)
@@ -2450,7 +2464,28 @@ namespace ps2_stubs
                     });
                     ++g_mpeg_stub_state.getPictureWaitTraceCount;
                 }
+                // When this thread also feeds the stream, nobody else can produce the picture it
+                // would wait for. That happens near the end of a movie: the last pictures sit
+                // behind audio the game's full sound ring refuses, and the ring only drains from
+                // the same loop. Give the game one vblank, then let it repeat its last picture
+                // so the loop keeps running.
+                const bool feedsItself = playback.feederThreadId != 0 &&
+                                         playback.feederThreadId == runtime->eeScheduler().currentThreadId();
                 lock.unlock();
+                if (feedsItself)
+                {
+                    runtime->eeScheduler().waitVSync(
+                        runtime->eeScheduler().currentVSyncTick(),
+                        -1,
+                        [rdram, runtime](R5900Context &resumeContext)
+                        {
+                            if (static_cast<int32_t>(getRegU32(&resumeContext, 2)) < 0)
+                            {
+                                return;
+                            }
+                            getMpegPicture(rdram, &resumeContext, runtime, true);
+                        });
+                }
                 runtime->eeScheduler().waitExternal(
                     EeWaitReason::Mpeg,
                     kMpegPictureWaitType,
@@ -2559,6 +2594,11 @@ namespace ps2_stubs
         }
 
         setReturnS32(ctx, 0);
+    }
+
+    void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        getMpegPicture(rdram, ctx, runtime, false);
     }
 
     void sceMpegGetPictureRAW8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
