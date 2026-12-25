@@ -1,6 +1,11 @@
 #ifndef PS2_VU1_H
 #define PS2_VU1_H
 
+#if defined(USE_SSE2NEON)
+#include "sse2neon.h"
+#else
+#include <emmintrin.h>
+#endif
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -40,6 +45,13 @@ struct VU1State
 };
 
 struct VU1CompiledAccess;
+
+// Passes SSE arguments in registers (the default elsewhere).
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
+#define PS2_VECTORCALL __vectorcall
+#else
+#define PS2_VECTORCALL
+#endif
 
 class VU1Interpreter
 {
@@ -161,7 +173,6 @@ private:
         uint32_t status = 0;
         uint32_t extraSticky = 0;
         uint32_t clip = 0;
-        bool valid = false;
         bool writesMac = false;
         bool writesStatus = false;
         bool writesSticky = false;
@@ -209,10 +220,15 @@ private:
     bool m_flagsLive = true;
     DecodedInstructionPair m_uncachedDecoded{};
     std::array<int32_t, kMaxDecodedPairs> m_pairRegion{}; // region pair index loaded at each pair, or -1
+    std::array<uint16_t, kMaxDecodedPairs> m_pairRun{};   // how many pairs from here on are consecutive region pairs
+    std::array<uint8_t, kMaxDecodedPairs> m_pairFlagsLive{}; // flagsLive of each cached pair, compact for compiled code
     bool m_hasCompiledChunks = false;                      // any pair of the cached code has a compiled chunk
     uint64_t m_cachedCodeHash = 0; // only while PS2X_VU1_CODE_DUMP is set
 
+    // Ring buffer: every entry has the same latency, so they become ready in the order they were queued.
     std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
+    uint32_t m_flagHead = 0;
+    uint32_t m_flagCount = 0;
     ScalarPipelineEntry m_fdiv{};
     std::array<ScalarPipelineEntry, 2> m_efu{};
     XgkickPipeline m_xgkick{};
@@ -226,8 +242,7 @@ private:
     // Earliest readyCycle of any queued pipeline entry (a lower bound). commitReadyPipelines
     // skips its scan until m_cycle reaches it.
     uint64_t m_nextCommitCycle = ~0ull;
-    // Occupied-slot bitmasks for the pipeline arrays, so commits visit only queued entries.
-    uint32_t m_flagMask = 0;
+    // Occupied-slot bitmask of m_efu, so commits visit only queued entries.
     uint32_t m_efuMask = 0;
     uint64_t m_efuResourceReady = 0;
     uint32_t m_workingClip = 0;
@@ -284,6 +299,8 @@ private:
     uint32_t calculateFmacProductSticky(uint8_t dest) const;
     bool fastFmacFlags(const float *result, uint8_t dest, uint8_t laneFlags[4], uint32_t &extraSticky) const;
     void updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest, uint32_t extraSticky);
+    bool PS2_VECTORCALL queueFmacFlagsFast(__m128 result, __m128 left, __m128 right, bool productSum, uint8_t dest);
+    FlagPipelineEntry *pushFlagEntry(bool upper, uint32_t instruction);
     void queueFsset(uint16_t immediate);
     void queueClip(uint32_t clip);
     void queueFcset(uint32_t clip);

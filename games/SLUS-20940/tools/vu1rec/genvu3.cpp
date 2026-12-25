@@ -1,8 +1,9 @@
 // vu1recomp: turns VU1 code images into C++ with each instruction pair specialized: the steps of
 // VU1Interpreter::execPair emitted with the pair's decoded fields as constants (VU1CompiledAccess
 // helpers), rare pairs and stalls going out of line to the interpreter's own code.
-// usage: genvu2 <out.cpp> <include-spelling> <capture-or-raw-image>...
+// Straight runs of pairs become one function each, with the checks execPair makes per pair made once per run.
 #include <array>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +58,16 @@ static std::vector<std::vector<uint8_t>> readImages(const char *path)
     return out;
 }
 
+static void emit(std::string &out, const char *format, ...)
+{
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    out += line;
+}
+
 static std::string usage(const Usage &u)
 {
     char buf[512];
@@ -108,6 +119,44 @@ static uint32_t lowestBit(uint32_t m)
     return i;
 }
 
+
+static bool isBranch(const Pair &p) { return p.lowerUsage.pipeline == VU1Interpreter::PipelineBranch; }
+static bool isReserved(const Pair &p) { return p.upperUsage.reserved || p.lowerUsage.reserved; }
+// Pairs with E/D/T bits stay with the interpreter's own step.
+static bool isPlain(const Pair &p) { return !isReserved(p) && !p.eBit && !p.dBit && !p.tBit; }
+static uint32_t special(uint32_t i) { return (i & 3u) | ((i >> 4) & 0x7Cu); }
+static bool upperWritesFlags(uint32_t u)
+{
+    const uint32_t op = u & 0x3Fu;
+    if (op >= 0x30u && op < 0x3Cu)
+        return false;
+    const uint32_t cls = op >= 0x3Cu ? special(u) : op;
+    return cls <= 0x0Fu || (cls >= 0x18u && cls <= 0x1Cu) || cls == 0x1Eu || (cls >= 0x20u && cls <= 0x2Au) || (cls >= 0x2Cu && cls <= 0x2Eu);
+}
+static bool upperWritesVf0(uint32_t u)
+{
+    if (DEST(u) == 0u)
+        return false;
+    if ((u & 0x3Fu) < 0x3Cu)
+        return FD(u) == 0u;
+    const uint32_t sp = special(u);
+    return ((sp >= 0x10u && sp <= 0x17u) || sp == 0x1Du) && FT(u) == 0u;
+}
+// Lower ops with an FT destination: LQ, and the special group's moves and loads.
+static bool lowerWritesVf0(const Pair &p)
+{
+    if (p.iBit || p.lower == 0u || p.lower == 0x8000033Cu || FT(p.lower) != 0u)
+        return false;
+    const uint32_t opHi = (p.lower >> 25) & 0x7Fu;
+    if (opHi == 0x00u)
+        return true;
+    if (opHi != 0x40u || (p.lower & 0x3Fu) < 0x3Cu)
+        return false;
+    const uint32_t sp = special(p.lower);
+    return sp == 0x30u || sp == 0x31u || sp == 0x34u || sp == 0x36u || sp == 0x3Du || sp == 0x40u || sp == 0x41u || sp == 0x64u;
+}
+static uint32_t viLatency(const Pair &p) { return p.lowerUsage.viLatency != 0u ? p.lowerUsage.viLatency : p.lowerUsage.latency; }
+static bool recordsVi(const Pair &p) { return p.writtenVi != 0u && p.lowerUsage.delaysNextBranchRead; }
 
 // usage: genvu3 <out-prefix> <include-spelling> <executable> <region-start-hex> <region-end-hex>
 // Compiles the region of the executable the game copies its VU1 microcode from, in chunks of 64
@@ -171,7 +220,22 @@ int main(int argc, char **argv)
         regs.clear();
         inFile = 0;
     };
-    size_t emitted = 0, specialized = 0, chunkFunctions = 0, skipped = 0;
+    size_t emitted = 0, specialized = 0, chunkFunctions = 0, skipped = 0, runs = 0;
+    // Pairs other code jumps to. Runs start there; relative branches keep their distance wherever the code is loaded.
+    std::vector<bool> target(regionPairs + 1u, false);
+    for (uint32_t k = 0; k < regionPairs; ++k)
+    {
+        uint32_t lower, upper;
+        std::memcpy(&lower, region.data() + k * 8u, 4);
+        std::memcpy(&upper, region.data() + k * 8u + 4u, 4);
+        const uint32_t opHi = (lower >> 25) & 0x7Fu;
+        if ((upper & 0x80000000u) == 0u && (opHi == 0x20u || opHi == 0x21u || opHi == 0x28u || opHi == 0x29u || (opHi >= 0x2Cu && opHi <= 0x2Fu)))
+        {
+            const int64_t t = static_cast<int64_t>(k) + 1 + IMM11(lower);
+            if (t >= 0 && t < regionPairs)
+                target[static_cast<size_t>(t)] = true;
+        }
+    }
     std::vector<uint8_t> image(kCodeSize);
     for (uint32_t c = 0; c < chunkCount; ++c)
     {
@@ -210,107 +274,199 @@ int main(int argc, char **argv)
         char reg[160];
         std::snprintf(reg, sizeof(reg), "        VU1Interpreter::registerCompiledChunk(%u, &chunk%s);\n", c, tag);
         regs += reg;
-        std::fprintf(o, "\nint chunk%s(VU1Interpreter &vu, uint64_t budgetEnd, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory)\n{\n", tag);
-        std::fprintf(o, "dispatch:\n    switch (A::regionPair(vu) - 0x%x)\n    {\n", lo);
+        std::string body;
+        emit(body, "\nint chunk%s(VU1Interpreter &vu, uint64_t budgetEnd, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory)\n{\n", tag);
+        emit(body, "dispatch:\n    switch (A::regionPair(vu) - 0x%x)\n    {\n", lo);
         for (uint32_t k = 0; k < n; ++k)
-            std::fprintf(o, "    case %u: goto L%02x;\n", k, k);
-        std::fprintf(o, "    default: return A::kRedispatch;\n    }\n");
+            emit(body, "    case %u: goto L%02x;\n", k, k);
+        emit(body, "    default: return A::kRedispatch;\n    }\n");
+        bool leader = true; // the previous pair does not flow into a run that already covers this one
+        uint32_t covered = 0;
         for (uint32_t k = 0; k < n; ++k)
         {
             ++emitted;
-            const Pair &p = pairs[k];
-            const std::string kp = std::string("k") + tag + "_" + [&] { char b[8]; std::snprintf(b, sizeof(b), "%02x", k); return std::string(b); }();
-            // Straight on to the next label only if the next pc holds the next region pair.
-            char follow[160];
-            if (k + 1u < n)
-                std::snprintf(follow, sizeof(follow), "    if (A::nextRegionPair(vu) != 0x%x) goto dispatch;\n", lo + k + 1u);
-            else
-                std::snprintf(follow, sizeof(follow), "    goto dispatch;\n");
-            std::fprintf(o, "L%02x:\n", k);
-            if (p.upperUsage.reserved || p.lowerUsage.reserved)
+            const auto name = [&](uint32_t j) { char b[24]; std::snprintf(b, sizeof(b), "k%s_%02x", tag, j); return std::string(b); };
+            const auto follow = [&](uint32_t next)
             {
-                std::fprintf(o, "    return A::kFallback;\n");
-                continue;
-            }
-            if (std::getenv("GEN_GENERIC") || p.upperVfShadowReg != 0u || p.eBit || p.dBit || p.tBit)
-            {
-                std::fprintf(o, "    if (const int r = A::generic(vu, %s, budgetEnd, vuData, dataSize, gs, memory, 0x%xu)) return r;\n",
-                             kp.c_str(), kCodeSize);
-                std::fputs(follow, o);
-                continue;
-            }
-            ++specialized;
-            std::string s = "    {\n        if (A::out(vu, budgetEnd)) return A::kBudget;\n        A::flagsLive(vu);\n";
-            char line[256];
-            const auto pipe = p.lowerUsage.pipeline;
-            const bool special = pipe == VU1Interpreter::PipelineFdiv || pipe == VU1Interpreter::PipelineEfu ||
-                                 p.lowerUsage.waitQ || p.lowerUsage.waitP || pipe == VU1Interpreter::PipelineXgkick;
-            std::string gate;
-            if (special)
-                gate = "true";
-            else
-            {
-                for (uint32_t r = 0; r < p.vfReadRegCount; ++r)
-                    gate += (gate.empty() ? "" : " || ") + std::string("A::vfBusy(vu, ") + std::to_string(p.vfReadRegs[r]) + ")";
-                for (uint32_t m = p.viReadMask; m; m &= m - 1u)
-                    gate += (gate.empty() ? "" : " || ") + std::string("A::viBusy(vu, ") + std::to_string(lowestBit(m)) + ")";
-                for (uint32_t m = p.accReadLanes; m; m &= m - 1u)
-                    gate += (gate.empty() ? "" : " || ") + std::string("A::accBusy(vu, ") + std::to_string(3u - lowestBit(m)) + ")";
-            }
-            if (!gate.empty())
-                s += "        if (" + gate + ")\n            if (!A::stall(vu, " + kp + ", budgetEnd)) return A::kBudget;\n";
-            const uint32_t w = p.writtenVi;
-            const bool recordVi = w != 0u && p.lowerUsage.delaysNextBranchRead;
-            if (recordVi)
-                s += "        const int32_t oldVi = A::vi(vu, " + std::to_string(w) + ");\n";
-            std::snprintf(line, sizeof(line), "        A::upper(vu, 0x%08xu);\n", p.upper);
-            s += line;
-            if (p.iBit)
-            {
-                float imm;
-                std::memcpy(&imm, &p.lower, 4);
-                const float norm = scratch.normalizeOperand(imm);
-                uint32_t bits;
-                std::memcpy(&bits, &norm, 4);
-                std::snprintf(line, sizeof(line), "        A::setI(vu, 0x%08xu);\n", bits);
-                s += line;
-            }
-            else
-            {
-                const char *helper = p.lowerKind == 0 ? VU1CompiledAccess::lowerHelperName(p.lower) : nullptr;
-                if (helper)
-                    std::snprintf(line, sizeof(line), "        A::vf0(vu);\n        A::%s(vu, 0x%08xu, vuData, dataSize);\n", helper, p.lower);
+                char b[200];
+                if (next < n)
+                    std::snprintf(b, sizeof(b), "if (A::nextRegionPair(vu) != 0x%x) goto dispatch;", lo + next);
                 else
-                    std::snprintf(line, sizeof(line), "        A::vf0(vu);\n        A::lower(vu, %u, 0x%08xu, 0x%08xu, vuData, dataSize, gs, memory);\n",
-                                  p.lowerKind, p.lower, p.upper);
-                s += line;
-            }
-            s += "        A::afterExec(vu, " + std::to_string(w) + ");\n";
-            for (uint32_t i = 0; i < p.vfWriteCount; ++i)
-                s += "        A::vfWrite(vu, " + std::to_string(p.vfWriteFlat[i]) + ", " + std::to_string(p.vfWriteLatency[i]) + ");\n";
-            if (const uint32_t viw = p.lowerUsage.viWrite & 0xFFFEu)
+                    std::snprintf(b, sizeof(b), "goto dispatch;");
+                return std::string(b);
+            };
+            emit(body, "L%02x:\n", k);
+            if (isReserved(pairs[k]))
             {
-                const uint32_t lat = p.lowerUsage.viLatency != 0u ? p.lowerUsage.viLatency : p.lowerUsage.latency;
-                for (uint32_t m = viw; m; m &= m - 1u)
-                    s += "        A::viWrite(vu, " + std::to_string(lowestBit(m)) + ", " + std::to_string(lat) + ");\n";
+                emit(body, "    return A::kFallback;\n");
+                covered = k + 1u;
+                continue;
             }
-            for (uint32_t m = p.upperUsage.accWrite & 0xFu; m; m &= m - 1u)
-                s += "        A::accWrite(vu, " + std::to_string(3u - lowestBit(m)) + ");\n";
-            if (recordVi)
-                s += "        A::recordVi(vu, " + std::to_string(w) + ", oldVi);\n";
-            s += "        A::zeroRegs(vu);\n        A::nextPc(vu);\n";
-            const bool branchPair = pipe == VU1Interpreter::PipelineBranch;
-            s += std::string("        const bool ended = A::endPending(vu) && A::endSlow(vu, ") + (branchPair ? "true" : "false") + ");\n";
-            s += "        A::advance(vu);\n        if (ended) return A::kEnded;\n    }\n";
-            s += follow;
-            std::fputs(s.c_str(), o);
+            leader = k == 0u || k >= covered || target[lo + k];
+            // The run from here: up to the next jump target, an unusual pair, or a branch's delay slot.
+            uint32_t len = 0;
+            bool branch = false;
+            if (leader)
+            {
+                while (k + len < n && isPlain(pairs[k + len]) && (len == 0u || !target[lo + k + len]))
+                {
+                    const uint32_t j = k + len;
+                    if (isBranch(pairs[j]))
+                    {
+                        if (j + 1u < n && isPlain(pairs[j + 1u]) && !isBranch(pairs[j + 1u]))
+                        {
+                            len += 2u;
+                            branch = true;
+                        }
+                        break;
+                    }
+                    ++len;
+                }
+            }
+            if (len != 0u)
+            {
+                ++runs;
+                specialized += len;
+                covered = std::max(covered, k + len);
+                std::string s;
+                char line[256];
+                std::snprintf(line, sizeof(line), "\nPS2_NOINLINE static int run%s_%02x(VU1Interpreter &vu, uint64_t budgetEnd, uint8_t *vuData, GS &gs, PS2Memory *memory)\n{\n", tag, k);
+                s += line;
+                s += "    constexpr uint32_t dataSize = A::kCompiledDataSize;\n    const uint32_t at = A::pairIndex(vu);\n";
+                for (uint32_t d = 0; d < len; ++d)
+                {
+                    const uint32_t j = k + d;
+                    const Pair &p = pairs[j];
+                    const auto pipe = p.lowerUsage.pipeline;
+                    // Which operands can still be pending? Writes before the run are at least d + 1 cycles old, writes
+                    // in it at least their distance, and no VF or VI write takes more than kMaxLatency cycles.
+                    constexpr uint32_t kMaxLatency = 4u;
+                    std::string gate;
+                    const auto add = [&](const std::string &test) { gate += (gate.empty() ? "" : " || ") + test; };
+                    for (uint32_t r = 0; r < p.vfReadRegCount; ++r)
+                    {
+                        const uint32_t reg = p.vfReadRegs[r];
+                        bool pending = reg != 0u && d + 1u < kMaxLatency;
+                        for (uint32_t e = 1u; e <= d && e < kMaxLatency; ++e)
+                            for (uint32_t w = 0; w < pairs[j - e].vfWriteCount; ++w)
+                            {
+                                if (pairs[j - e].vfWriteLatency[w] > kMaxLatency) { std::printf("latency\n"); return 3; }
+                                pending = pending || (pairs[j - e].vfWriteFlat[w] / 4u == reg && pairs[j - e].vfWriteLatency[w] > e);
+                            }
+                        if (pending)
+                            add("A::vfBusy(vu, " + std::to_string(reg) + ")");
+                    }
+                    for (uint32_t m = p.viReadMask; m; m &= m - 1u)
+                    {
+                        const uint32_t reg = lowestBit(m);
+                        bool pending = d + 1u < kMaxLatency;
+                        for (uint32_t e = 1u; e <= d && e < kMaxLatency; ++e)
+                            pending = pending || (((pairs[j - e].lowerUsage.viWrite >> reg) & 1u) != 0u && viLatency(pairs[j - e]) > e);
+                        if (pending)
+                            add("A::viBusy(vu, " + std::to_string(reg) + ")");
+                    }
+                    static_assert(VU1Interpreter::kAccForwardLatency == 1u, "ACC is always ready for the next pair");
+                    if (pipe == VU1Interpreter::PipelineFdiv || p.lowerUsage.waitQ)
+                        add("A::fdivBusy(vu)");
+                    if (pipe == VU1Interpreter::PipelineEfu)
+                        add("A::efuBusy(vu)");
+                    if (p.lowerUsage.waitP)
+                        add("A::efuPending(vu)");
+                    if (pipe == VU1Interpreter::PipelineXgkick)
+                        add("A::xgkickBusy(vu)");
+                    std::snprintf(line, sizeof(line), "        { // %02x\n", j);
+                    s += line;
+                    if (!gate.empty())
+                    {
+                        std::snprintf(line, sizeof(line), "            A::setPc(vu, at + %uu);\n            if (!A::stall(vu, %s, budgetEnd)) return A::kBudget;\n            if (!A::budgetCovers(vu, budgetEnd, %u)) return A::kContinue;\n",
+                                      d, name(j).c_str(), len - d);
+                        s += "        if (" + gate + ")\n        {\n" + line + "        }\n";
+                    }
+                    const uint32_t w = p.writtenVi;
+                    if (recordsVi(p))
+                        s += "        const int32_t oldVi = A::vi(vu, " + std::to_string(w) + ");\n";
+                    if (upperWritesFlags(p.upper))
+                        s += "        A::flagsLiveAt(vu, at + " + std::to_string(d) + "u);\n";
+                    const std::string shadow = std::to_string(p.upperVfShadowReg);
+                    if (p.upperVfShadowReg != 0u)
+                        s += "        const __m128 oldVf = A::loadVf(vu, " + shadow + ");\n";
+                    std::snprintf(line, sizeof(line), "        A::upper(vu, 0x%08xu);\n", p.upper);
+                    s += line;
+                    if (p.upperVfShadowReg != 0u)
+                        s += "        const __m128 upperVf = A::loadVf(vu, " + shadow + ");\n        A::storeVf(vu, " + shadow + ", oldVf);\n";
+                    if (p.iBit)
+                    {
+                        float imm;
+                        std::memcpy(&imm, &p.lower, 4);
+                        const float norm = scratch.normalizeOperand(imm);
+                        uint32_t bits;
+                        std::memcpy(&bits, &norm, 4);
+                        std::snprintf(line, sizeof(line), "        A::setI(vu, 0x%08xu);\n", bits);
+                        s += line;
+                    }
+                    if (upperWritesVf0(p.upper))
+                        s += "        A::vf0(vu);\n";
+                    if (!p.iBit && p.lowerKind != 1u)
+                    {
+                        if (isBranch(p))
+                            s += "        A::setPc(vu, at + " + std::to_string(d) + "u);\n";
+                        const char *helper = p.lowerKind == 0 ? VU1CompiledAccess::lowerHelperName(p.lower) : nullptr;
+                        if (helper)
+                            std::snprintf(line, sizeof(line), "        A::%s(vu, 0x%08xu, vuData, dataSize);\n", helper, p.lower);
+                        else
+                            std::snprintf(line, sizeof(line), "        A::lower(vu, %u, 0x%08xu, 0x%08xu, vuData, dataSize, gs, memory);\n", p.lowerKind, p.lower, p.upper);
+                        s += line;
+                    }
+                    if (p.upperVfShadowReg != 0u)
+                        s += "        A::storeVf(vu, " + shadow + ", upperVf);\n";
+                    if (w != 0u)
+                        s += "        A::afterExec(vu, " + std::to_string(w) + ");\n";
+                    else if (d == 0u || recordsVi(pairs[j - 1u]))
+                        s += "        A::clearViBackup(vu);\n";
+                    for (uint32_t i = 0; i < p.vfWriteCount;)
+                    {
+                        const uint32_t reg = p.vfWriteFlat[i] / 4u, lat = p.vfWriteLatency[i];
+                        uint32_t lanes = 0;
+                        for (; i < p.vfWriteCount && p.vfWriteFlat[i] / 4u == reg && p.vfWriteLatency[i] == lat; ++i)
+                            lanes |= 1u << (p.vfWriteFlat[i] & 3u);
+                        std::snprintf(line, sizeof(line), "        A::vfWriteLanes(vu, %u, %u, %u);\n", reg, lanes, lat);
+                        s += line;
+                    }
+                    for (uint32_t m = p.lowerUsage.viWrite & 0xFFFEu; m; m &= m - 1u)
+                        s += "        A::viWrite(vu, " + std::to_string(lowestBit(m)) + ", " + std::to_string(viLatency(p)) + ");\n";
+                    if (recordsVi(p))
+                        s += "        A::recordVi(vu, " + std::to_string(w) + ", oldVi);\n";
+                    if (lowerWritesVf0(p))
+                        s += "        A::vf0(vu);\n";
+                    if (isBranch(p))
+                        s += "        A::enterDelaySlot(vu);\n";
+                    if (d + 1u == len)
+                    {
+                        s += "        A::setPc(vu, at + " + std::to_string(len) + "u);\n";
+                        if (branch)
+                            s += "        A::leaveDelaySlot(vu);\n";
+                    }
+                    s += "        A::advance(vu);\n        }\n";
+                }
+                s += "    return A::kContinue;\n}\n";
+                std::fputs(s.c_str(), o);
+                std::snprintf(line, sizeof(line), "    if (A::runReady(vu, budgetEnd, %u))\n    {\n        if (const int r = run%s_%02x(vu, budgetEnd, vuData, gs, memory)) return r;\n        ", len, tag, k);
+                body += line + follow(k + len) + "\n";
+                if (k + len < n)
+                    emit(body, "        goto L%02x;\n", k + len);
+                body += "    }\n";
+            }
+            // One pair the interpreter's way: entry inside a run, a pending branch or end, or the budget's last cycles.
+            emit(body, "    if (const int r = A::generic(vu, %s, budgetEnd, vuData, dataSize, gs, memory, 0x%xu)) return r;\n    %s\n",
+                         name(k).c_str(), kCodeSize, follow(k + 1u).c_str());
         }
+        std::fputs(body.c_str(), o);
         std::fprintf(o, "}\n");
         if (++inFile == perFile)
             closeFile();
     }
     closeFile();
-    std::printf("region 0x%x-0x%x: %u chunks, %zu compiled (%zu data-only skipped), %zu pairs (%zu specialized) in %u file(s)\n",
-                regionStart, regionEnd, chunkCount, chunkFunctions, skipped, emitted, specialized, fileIndex);
+    std::printf("region 0x%x-0x%x: %u chunks, %zu compiled (%zu data-only skipped), %zu pairs, %zu run(s) covering %zu in %u file(s)\n",
+                regionStart, regionEnd, chunkCount, chunkFunctions, skipped, emitted, runs, specialized, fileIndex);
     return 0;
 }

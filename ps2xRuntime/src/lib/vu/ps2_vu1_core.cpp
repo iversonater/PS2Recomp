@@ -74,11 +74,11 @@ VU1Interpreter::VU1Interpreter(Unit unit)
 
 void VU1Interpreter::resetScheduler()
 {
-    m_flagPipeline = {};
+    m_flagHead = m_flagCount = 0;
     m_fdiv = {};
     m_efu = {};
     m_nextCommitCycle = ~0ull;
-    m_flagMask = m_efuMask = 0;
+    m_efuMask = 0;
     // Not m_xgkick = {}: that zeroes and copies its 64 KB packet buffer, which is never read past copiedBytes.
     m_xgkick.sourceAddress = m_xgkick.totalBytes = m_xgkick.copiedBytes = 0u;
     m_xgkick.currentTagEnd = m_xgkick.cycleCredit = 0u;
@@ -468,32 +468,79 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
         status |= flags;
     }
 
-    FlagPipelineEntry *entry = nullptr;
-    for (FlagPipelineEntry &candidate : m_flagPipeline)
-    {
-        if (!candidate.valid)
-        {
-            entry = &candidate;
-            break;
-        }
-    }
+    FlagPipelineEntry *entry = pushFlagEntry(true, 0xFFFFFFFFu);
     if (!entry)
-    {
-        reportReservedInstruction(true, 0xFFFFFFFFu);
         return;
-    }
-
-    *entry = {};
-    entry->valid = true;
-    entry->issueCycle = m_cycle;
-    entry->readyCycle = m_cycle + kFmacLatency;
-    m_nextCommitCycle = std::min(m_nextCommitCycle, entry->readyCycle);
-    m_flagMask |= 1u << static_cast<uint32_t>(entry - m_flagPipeline.data());
     entry->mac = mac;
     entry->status = status;
     entry->extraSticky = extraSticky;
     entry->writesMac = true;
     entry->writesStatus = true;
+}
+
+// The next free flag pipeline slot, ready kFmacLatency cycles from now and writing nothing yet.
+VU1Interpreter::FlagPipelineEntry *VU1Interpreter::pushFlagEntry(bool upper, uint32_t instruction)
+{
+    if (m_flagCount >= kMaxFlagEntries)
+    {
+        reportReservedInstruction(upper, instruction);
+        return nullptr;
+    }
+    FlagPipelineEntry &entry = m_flagPipeline[(m_flagHead + m_flagCount) % kMaxFlagEntries];
+    ++m_flagCount;
+    entry.issueCycle = m_cycle;
+    entry.readyCycle = m_cycle + kFmacLatency;
+    entry.writesMac = entry.writesStatus = entry.writesSticky = entry.writesClip = false;
+    m_nextCommitCycle = std::min(m_nextCommitCycle, entry.readyCycle);
+    return &entry;
+}
+
+// fastFmacFlags and updateFmacFlags in one step on SSE lanes, for execUpperFast. left and right are the
+// normalized product operands (unused unless productSum). Returns false, with nothing queued, when a
+// lane needs the exact path.
+bool PS2_VECTORCALL VU1Interpreter::queueFmacFlagsFast(__m128 result, __m128 left, __m128 right, bool productSum, uint8_t dest)
+{
+    // DEST and MAC lanes run x = bit 3 ... w = bit 0; movemask lanes run x = bit 0 ... w = bit 3.
+    static constexpr uint8_t kReverse[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    const uint32_t lanes = kReverse[dest & 0xFu];
+    const auto exponentOf = [](__m128 value)
+    { return _mm_and_si128(_mm_srli_epi32(_mm_castps_si128(value), 23), _mm_set1_epi32(0xFF)); };
+    const auto maskOf = [](__m128i value)
+    { return static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(value))); };
+    const auto outsideSafeRange = [](__m128i exponent)
+    { return _mm_or_si128(_mm_cmplt_epi32(exponent, _mm_set1_epi32(2)), _mm_cmpgt_epi32(exponent, _mm_set1_epi32(0xFD))); };
+
+    const __m128i sumExponent = exponentOf(result);
+    uint32_t unsafe = maskOf(outsideSafeRange(sumExponent));
+    const uint32_t sumSign = static_cast<uint32_t>(_mm_movemask_ps(result)) & lanes;
+    uint32_t zeroLanes = 0u;
+    uint32_t sticky = 0u;
+    if (productSum)
+    {
+        const __m128 zero = _mm_setzero_ps();
+        const uint32_t zeroProduct = static_cast<uint32_t>(_mm_movemask_ps(_mm_or_ps(_mm_cmpeq_ps(left, zero), _mm_cmpeq_ps(right, zero))));
+        const uint32_t productSign = static_cast<uint32_t>(_mm_movemask_ps(_mm_xor_ps(left, right)));
+        const __m128i productExponent = exponentOf(_mm_mul_ps(left, right));
+        const uint32_t unsafeProduct = maskOf(_mm_or_si128(
+            outsideSafeRange(productExponent),
+            _mm_cmpgt_epi32(productExponent, _mm_add_epi32(sumExponent, _mm_set1_epi32(20)))));
+        zeroLanes = zeroProduct & static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpeq_ps(result, zero)));
+        unsafe = (unsafe & ~zeroLanes) | (unsafeProduct & ~zeroProduct);
+        sticky = ((zeroProduct & lanes) != 0u ? 0x1u : 0u) | ((productSign & lanes) != 0u ? 0x2u : 0u);
+        zeroLanes &= lanes;
+    }
+    if ((unsafe & lanes) != 0u)
+        return false;
+
+    FlagPipelineEntry *entry = pushFlagEntry(true, 0xFFFFFFFFu);
+    if (!entry)
+        return true;
+    entry->mac = kReverse[zeroLanes] | (static_cast<uint32_t>(kReverse[sumSign]) << 4);
+    entry->status = (zeroLanes != 0u ? 0x1u : 0u) | (sumSign != 0u ? 0x2u : 0u);
+    entry->extraSticky = sticky;
+    entry->writesMac = true;
+    entry->writesStatus = true;
+    return true;
 }
 
 // Flags without the exact (double) recompute, for the common case where they are
@@ -633,75 +680,44 @@ void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest)
 
 void VU1Interpreter::queueFsset(uint16_t immediate)
 {
-    for (FlagPipelineEntry &entry : m_flagPipeline)
+    for (uint32_t index = 0; index < m_flagCount; ++index)
     {
-        if (entry.valid && entry.issueCycle == m_cycle)
+        FlagPipelineEntry &entry = m_flagPipeline[(m_flagHead + index) % kMaxFlagEntries];
+        if (entry.issueCycle == m_cycle)
             entry.writesStatus = false;
     }
 
-    for (FlagPipelineEntry &entry : m_flagPipeline)
+    if (FlagPipelineEntry *entry = pushFlagEntry(false, 0xFFFFFFFEu))
     {
-        if (!entry.valid)
-        {
-            entry = {};
-            entry.valid = true;
-            entry.issueCycle = m_cycle;
-            entry.readyCycle = m_cycle + kFmacLatency;
-            m_nextCommitCycle = std::min(m_nextCommitCycle, entry.readyCycle);
-            m_flagMask |= 1u << static_cast<uint32_t>(&entry - m_flagPipeline.data());
-            entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
-            entry.writesSticky = true;
-            return;
-        }
+        entry->status = static_cast<uint32_t>(immediate) & 0xFC0u;
+        entry->writesSticky = true;
     }
-    reportReservedInstruction(false, 0xFFFFFFFEu);
 }
 
 void VU1Interpreter::queueClip(uint32_t clip)
 {
     m_workingClip = ((m_workingClip << 6) | (clip & 0x3Fu)) & 0xFFFFFFu;
-    for (FlagPipelineEntry &entry : m_flagPipeline)
+    if (FlagPipelineEntry *entry = pushFlagEntry(true, 0xFFFFFFFDu))
     {
-        if (!entry.valid)
-        {
-            entry = {};
-            entry.valid = true;
-            entry.issueCycle = m_cycle;
-            entry.readyCycle = m_cycle + kFmacLatency;
-            m_nextCommitCycle = std::min(m_nextCommitCycle, entry.readyCycle);
-            m_flagMask |= 1u << static_cast<uint32_t>(&entry - m_flagPipeline.data());
-            entry.clip = m_workingClip;
-            entry.writesClip = true;
-            return;
-        }
+        entry->clip = m_workingClip;
+        entry->writesClip = true;
     }
-    reportReservedInstruction(true, 0xFFFFFFFDu);
 }
 
 void VU1Interpreter::queueFcset(uint32_t clip)
 {
     m_workingClip = clip & 0xFFFFFFu;
-    for (FlagPipelineEntry &entry : m_flagPipeline)
+    for (uint32_t index = 0; index < m_flagCount; ++index)
     {
-        if (entry.valid && entry.issueCycle == m_cycle)
+        FlagPipelineEntry &entry = m_flagPipeline[(m_flagHead + index) % kMaxFlagEntries];
+        if (entry.issueCycle == m_cycle)
             entry.writesClip = false;
     }
-    for (FlagPipelineEntry &entry : m_flagPipeline)
+    if (FlagPipelineEntry *entry = pushFlagEntry(false, 0xFFFFFFFAu))
     {
-        if (!entry.valid)
-        {
-            entry = {};
-            entry.valid = true;
-            entry.issueCycle = m_cycle;
-            entry.readyCycle = m_cycle + kFmacLatency;
-            m_nextCommitCycle = std::min(m_nextCommitCycle, entry.readyCycle);
-            m_flagMask |= 1u << static_cast<uint32_t>(&entry - m_flagPipeline.data());
-            entry.clip = m_workingClip;
-            entry.writesClip = true;
-            return;
-        }
+        entry->clip = m_workingClip;
+        entry->writesClip = true;
     }
-    reportReservedInstruction(false, 0xFFFFFFFAu);
 }
 
 void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
@@ -736,20 +752,6 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
     reportReservedInstruction(false, 0xFFFFFFF9u);
 }
 
-void VU1Interpreter::writeStore(uint32_t address, const uint32_t words[4], uint8_t laneMask)
-{
-    // Stores land one cycle after issue. Nothing reads VU memory within that cycle (one lower
-    // op per pair, and PATH1 copies at the cycle boundary after the store's cycle), so write now.
-    if (m_activeVuData && address + 16u <= m_activeVuDataSize)
-    {
-        uint8_t *target = m_activeVuData + address;
-        for (uint32_t component = 0; component < 4u; ++component)
-        {
-            if ((laneMask & laneForComponent(component)) != 0u)
-                std::memcpy(target + component * 4u, &words[component], 4u);
-        }
-    }
-}
 
 void VU1Interpreter::commitDuePipelines()
 {
@@ -772,15 +774,13 @@ void VU1Interpreter::commitDuePipelines()
         }
     };
 
-    forEachSlot(m_flagMask, [&](uint32_t index)
+    while (m_flagCount != 0u)
     {
-        FlagPipelineEntry &entry = m_flagPipeline[index];
-        if (!entry.valid)
-            return true;
+        const FlagPipelineEntry &entry = m_flagPipeline[m_flagHead];
         if (entry.readyCycle > m_cycle)
         {
             noteLater(entry.readyCycle);
-            return false;
+            break;
         }
         if (entry.writesMac)
             m_state.mac = entry.mac;
@@ -790,14 +790,12 @@ void VU1Interpreter::commitDuePipelines()
             m_state.status = (m_state.status & 0xFF0u) | current | ((current | entry.extraSticky) << 6);
         }
         if (entry.writesSticky)
-        {
             m_state.status = (m_state.status & 0x03Fu) | (entry.status & 0xFC0u);
-        }
         if (entry.writesClip)
             m_state.clip = entry.clip;
-        entry = {};
-        return true;
-    });
+        m_flagHead = (m_flagHead + 1u) % kMaxFlagEntries;
+        --m_flagCount;
+    }
 
     if (m_fdiv.valid && m_fdiv.readyCycle <= m_cycle)
     {
@@ -955,10 +953,7 @@ bool VU1Interpreter::pipelinesPending() const
     for (const ScalarPipelineEntry &entry : m_efu)
         if (entry.valid)
             return true;
-    for (const FlagPipelineEntry &entry : m_flagPipeline)
-        if (entry.valid)
-            return true;
-    return false;
+    return m_flagCount != 0u;
 }
 
 void VU1Interpreter::flushPipelines()
@@ -1696,7 +1691,7 @@ void VU1Interpreter::matchCompiledRegion(const uint8_t *vuCode, uint32_t pairCou
     m_pairRegion.fill(-1);
     m_hasCompiledChunks = false;
     CompiledRegion &region = compiledRegion();
-    // Compiled code assumes a full 16 KiB code image (VU1CompiledAccess::nextPc).
+    // Compiled code assumes a full 16 KiB code image (VU1CompiledAccess::setPc).
     if (m_unit != Unit::VU1 || pairCount != kMaxDecodedPairs || !region.bytes || !compiledProgramsEnabled())
         return;
     std::call_once(region.indexed, [&region]
@@ -1834,6 +1829,14 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
     m_cachedCodeReadsFlags = readsFlags;
     computeFlagLiveness(pairCount);
     matchCompiledRegion(vuCode, pairCount);
+    uint32_t run = 0u;
+    for (uint32_t i = pairCount; i-- > 0u;)
+    {
+        const bool joined = i + 1u < pairCount && m_pairRegion[i + 1u] == m_pairRegion[i] + 1;
+        run = m_pairRegion[i] < 0 ? 0u : joined ? run + 1u : 1u;
+        m_pairRun[i] = static_cast<uint16_t>(run);
+        m_pairFlagsLive[i] = m_decodedCodeCache[i].flagsLive ? 1u : 0u;
+    }
     m_cachedCodeHash = codeDumpEnabled() ? hashCode(vuCode, codeSize) : 0u;
 
     m_cachedVuCode = vuCode;
@@ -1946,7 +1949,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     commitReadyPipelines();
     // Compiled chunks run where the loaded code matched them; the interpreter runs the rest and hands
     // back to compiled code at the next pair that has some. Both switch only between pairs.
-    const bool useCompiled = cacheTracked && m_hasCompiledChunks && codeSize == m_cachedCodeSize;
+    const bool useCompiled = cacheTracked && m_hasCompiledChunks && codeSize == m_cachedCodeSize &&
+                             dataSize == VU1CompiledAccess::kCompiledDataSize;
     const bool dumping = cacheTracked && codeDumpEnabled();
     bool tryCompiled = useCompiled;
     bool interpretOne = false; // compiled code just handed this pc back

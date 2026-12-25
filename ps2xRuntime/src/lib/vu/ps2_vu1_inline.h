@@ -96,6 +96,15 @@ PS2_FORCE_INLINE void VU1Interpreter::applyDest(float *dst, const float *result,
         dst[3] = result[3];
 }
 
+PS2_FORCE_INLINE void VU1Interpreter::writeStore(uint32_t address, const uint32_t words[4], uint8_t laneMask)
+{
+    // Stores land one cycle after issue. Nothing reads VU memory within that cycle (one lower
+    // op per pair, and PATH1 copies at the cycle boundary after the store's cycle), so write now.
+    if (m_activeVuData && address + 16u <= m_activeVuDataSize)
+        vu1detail::storeDest(reinterpret_cast<float *>(m_activeVuData + address),
+                             _mm_loadu_ps(reinterpret_cast<const float *>(words)), laneMask);
+}
+
 // SSE path for the common upper ops when this pair's MAC/status flags are dead (m_flagsLive false):
 // the same float operations as execUpper, lane by lane, so results are bit-identical. Returns false
 // for anything it does not handle.
@@ -142,6 +151,19 @@ PS2_FORCE_INLINE bool VU1Interpreter::execUpperFast(uint32_t instr)
             vu1detail::storeDest(m_state.vf[ft], value, dest);
             return true;
         }
+        if (op == 0x1Fu) // CLIP: |x|, |y|, |z| against |w|, compared as ordered integers
+        {
+            uint32_t wBits = 0u;
+            std::memcpy(&wBits, &m_state.vf[ft][3], sizeof(wBits));
+            const __m128i limit = _mm_set1_epi32((wBits & 0x7F800000u) != 0u ? static_cast<int32_t>(wBits & 0x7FFFFFFFu) : 0x007FFFFF);
+            const __m128i bits = _mm_loadu_si128(reinterpret_cast<const __m128i *>(m_state.vf[fs]));
+            const __m128i flipped = _mm_xor_si128(bits, _mm_set1_epi32(static_cast<int>(0x80000000u)));
+            static constexpr uint8_t kSpread[8] = {0x00u, 0x01u, 0x04u, 0x05u, 0x10u, 0x11u, 0x14u, 0x15u};
+            const int above = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(bits, limit))) & 7;
+            const int below = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(flipped, limit))) & 7;
+            queueClip(kSpread[above] | (static_cast<uint32_t>(kSpread[below]) << 1));
+            return true;
+        }
         if (!accOp)
             return false;
         toAcc = true;
@@ -154,7 +176,7 @@ PS2_FORCE_INLINE bool VU1Interpreter::execUpperFast(uint32_t instr)
 
     const __m128 vs = vu1detail::normalizeLanes(_mm_loadu_ps(m_state.vf[fs]));
     const __m128 vt = vu1detail::normalizeLanes(_mm_loadu_ps(m_state.vf[ft]));
-    const auto acc = [this]() { return vu1detail::normalizeLanes(_mm_loadu_ps(m_state.acc)); };
+    const __m128 acc = vu1detail::normalizeLanes(_mm_loadu_ps(m_state.acc));
     __m128 other;
     if (op <= 0x1Bu)
         other = _mm_set1_ps(normalizeOperand(m_state.vf[ft][op & 3u]));
@@ -166,6 +188,8 @@ PS2_FORCE_INLINE bool VU1Interpreter::execUpperFast(uint32_t instr)
         other = _mm_set1_ps(normalizeOperand(m_state.i));
 
     __m128 result;
+    __m128 left = vs, right = other; // product operands, for the flags
+    bool productSum = false;
     bool fmac = true;
     switch (op)
     {
@@ -182,12 +206,14 @@ PS2_FORCE_INLINE bool VU1Interpreter::execUpperFast(uint32_t instr)
     case 0x08: case 0x09: case 0x0A: case 0x0B: // MADDbc
     case 0x21: case 0x23:                       // MADDq, MADDi
     case 0x29:                                  // MADD
-        result = _mm_add_ps(acc(), _mm_mul_ps(vs, other));
+        result = _mm_add_ps(acc, _mm_mul_ps(vs, other));
+        productSum = true;
         break;
     case 0x0C: case 0x0D: case 0x0E: case 0x0F: // MSUBbc
     case 0x25: case 0x27:                       // MSUBq, MSUBi
     case 0x2D:                                  // MSUB
-        result = _mm_sub_ps(acc(), _mm_mul_ps(vs, other));
+        result = _mm_sub_ps(acc, _mm_mul_ps(vs, other));
+        productSum = true;
         break;
     case 0x18: case 0x19: case 0x1A: case 0x1B: // MULbc
     case 0x1C: case 0x1E:                       // MULq, MULi
@@ -212,10 +238,11 @@ PS2_FORCE_INLINE bool VU1Interpreter::execUpperFast(uint32_t instr)
         break;
     case 0x2E: // OPMSUB / OPMULA: xyz cross terms, w = 0
     {
-        const __m128 left = _mm_shuffle_ps(vs, vs, _MM_SHUFFLE(3, 0, 2, 1));
-        const __m128 right = _mm_shuffle_ps(vt, vt, _MM_SHUFFLE(3, 1, 0, 2));
+        left = _mm_shuffle_ps(vs, vs, _MM_SHUFFLE(3, 0, 2, 1));
+        right = _mm_shuffle_ps(vt, vt, _MM_SHUFFLE(3, 1, 0, 2));
         const __m128 product = _mm_mul_ps(left, right);
-        result = toAcc ? product : _mm_sub_ps(acc(), product);
+        result = toAcc ? product : _mm_sub_ps(acc, product);
+        productSum = !toAcc;
         result = _mm_and_ps(result, _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1)));
         break;
     }
@@ -227,6 +254,13 @@ PS2_FORCE_INLINE bool VU1Interpreter::execUpperFast(uint32_t instr)
     {
         if (m_flagsLive)
         {
+            if (dest == 0u)
+                return true;
+            if (queueFmacFlagsFast(result, left, right, productSum, dest))
+            {
+                vu1detail::storeDest(toAcc ? m_state.acc : m_state.vf[FD(instr)], result, dest);
+                return true;
+            }
             alignas(16) float lanes[4];
             _mm_store_ps(lanes, result);
             if (toAcc)
@@ -487,7 +521,7 @@ PS2_FORCE_INLINE bool VU1Interpreter::applyEndBits(bool eBit, bool dBit, bool tB
 }
 
 // Building blocks for recompiled microcode. A generated program holds one constexpr decoded pair
-// per instruction pair and calls step<pair> at each label, so execPair folds to that pair's code.
+// per instruction pair, a function per straight run of pairs, and one per chunk that enters them.
 struct VU1CompiledAccess
 {
     using Pair = VU1Interpreter::DecodedInstructionPair;
@@ -501,8 +535,8 @@ struct VU1CompiledAccess
     static constexpr int kRedispatch = -1; // the pc left the chunk
     static constexpr uint32_t kChunkPairs = VU1Interpreter::kCompiledChunkPairs;
     static constexpr uint32_t kCompiledCodeSize = VU1Interpreter::kMaxDecodedPairs * 8u;
+    static constexpr uint32_t kCompiledDataSize = 0x4000u; // run() uses compiled code only with VU1's 16 KiB of data
 
-    static uint32_t pc(const VU1Interpreter &vu) { return vu.m_state.pc; }
     // Region pair index loaded at the current pc (-1 if none). Generated code is addressed by it:
     // compiled code goes on to the next region pair only if that is what is loaded at the next pc.
     static PS2_FORCE_INLINE int32_t regionPair(const VU1Interpreter &vu)
@@ -510,7 +544,7 @@ struct VU1CompiledAccess
         const uint32_t pc = vu.m_state.pc;
         return (pc & 7u) == 0u ? vu.m_pairRegion[pc >> 3] : -1;
     }
-    // The same after a pair ran in compiled code: its pc is pair-aligned (nextPc, branch targets).
+    // The same after a pair ran in compiled code: its pc is pair-aligned (setPc, branch targets).
     static PS2_FORCE_INLINE int32_t nextRegionPair(const VU1Interpreter &vu) { return vu.m_pairRegion[vu.m_state.pc >> 3]; }
 
     // For the generator: the decoded pairs (flag liveness included) the interpreter uses for an image.
@@ -526,18 +560,10 @@ struct VU1CompiledAccess
         return vu.execPair(d, budgetEnd, vuData, dataSize, gs, memory, codeSize);
     }
 
-    // Specialized pairs: the steps of execPair, with the pair's fields as constants. The generator
-    // emits them in execPair's order.
-    static PS2_FORCE_INLINE bool out(const VU1Interpreter &vu, uint64_t budgetEnd)
-    {
-        return vu.m_cycle >= budgetEnd || vu.m_stopRequested;
-    }
-    // Flag liveness depends on the code around a chunk, so it comes from the decode cache, not the generator.
-    static PS2_FORCE_INLINE void flagsLive(VU1Interpreter &vu) { vu.m_flagsLive = vu.m_decodedCodeCache[vu.m_state.pc >> 3].flagsLive; }
+    // Specialized pairs: the steps of execPair in its order, with the pair's fields as constants.
     // Conservative operand-pending tests; stall() then computes the exact ready cycle.
     static PS2_FORCE_INLINE bool vfBusy(const VU1Interpreter &vu, uint32_t reg) { return vu.m_vfRegReady[reg] > vu.m_cycle; }
     static PS2_FORCE_INLINE bool viBusy(const VU1Interpreter &vu, uint32_t reg) { return vu.m_viReady[reg] > vu.m_cycle; }
-    static PS2_FORCE_INLINE bool accBusy(const VU1Interpreter &vu, uint32_t lane) { return vu.m_accReady[lane] > vu.m_cycle; }
     // execPair's stall loop. False when the cycle budget ran out.
     static PS2_NOINLINE bool stall(VU1Interpreter &vu, const Pair &d, uint64_t budgetEnd)
     {
@@ -579,46 +605,8 @@ struct VU1CompiledAccess
         if (writtenVi != 0u)
             vu.m_state.vi[writtenVi] = static_cast<int16_t>(vu.m_state.vi[writtenVi]);
     }
-    static PS2_FORCE_INLINE void vfWrite(VU1Interpreter &vu, uint32_t flat, uint32_t latency)
-    {
-        const uint64_t ready = vu.m_cycle + latency;
-        vu.m_vfReady[0].data()[flat] = ready;
-        uint64_t &regReady = vu.m_vfRegReady[flat >> 2];
-        regReady = std::max(regReady, ready);
-    }
     static PS2_FORCE_INLINE void viWrite(VU1Interpreter &vu, uint32_t reg, uint32_t latency) { vu.m_viReady[reg] = vu.m_cycle + latency; }
-    static PS2_FORCE_INLINE void accWrite(VU1Interpreter &vu, uint32_t lane)
-    {
-        vu.m_accReady[lane] = vu.m_cycle + VU1Interpreter::kAccForwardLatency;
-    }
     static PS2_FORCE_INLINE void recordVi(VU1Interpreter &vu, uint32_t reg, int32_t oldVi) { vu.recordViWriteForBranch(static_cast<uint8_t>(reg), oldVi); }
-    static PS2_FORCE_INLINE void zeroRegs(VU1Interpreter &vu)
-    {
-        vf0(vu);
-        vu.m_state.vi[0] = 0;
-    }
-    static PS2_FORCE_INLINE void advancePc(VU1Interpreter &vu, uint32_t codeSize) { vu.advancePc(codeSize); }
-    static PS2_FORCE_INLINE void vi0(VU1Interpreter &vu) { vu.m_state.vi[0] = 0; }
-    // advancePc for a pair at a known pc: the fallthrough pc is a constant, a pending branch is rare.
-    // The pc after this pair (compiled code runs only from a full 16 KiB VU1 code image).
-    static PS2_FORCE_INLINE void nextPc(VU1Interpreter &vu)
-    {
-        vu.m_state.pc = (vu.m_state.pc + 8u) & (kCompiledCodeSize - 1u);
-        if (vu.m_state.branchPending)
-            takeBranch(vu);
-    }
-    static PS2_NOINLINE void takeBranch(VU1Interpreter &vu)
-    {
-        if (vu.m_state.branchDelay == 0u)
-        {
-            vu.m_state.pc = vu.m_state.branchTarget & vu.microAddressMask();
-            vu.m_state.branchPending = false;
-        }
-        else
-        {
-            --vu.m_state.branchDelay;
-        }
-    }
     // Generated code resets vf0/vi0 only after pairs that write them, so it starts only when they hold
     // their constant values (the interpreter restores them after every pair).
     static PS2_FORCE_INLINE bool constantRegsIntact(const VU1Interpreter &vu)
@@ -627,13 +615,53 @@ struct VU1CompiledAccess
                vu.m_state.vf[0][2] == 0.0f && vu.m_state.vf[0][3] == 1.0f &&
                !std::signbit(vu.m_state.vf[0][0]) && !std::signbit(vu.m_state.vf[0][1]) && !std::signbit(vu.m_state.vf[0][2]);
     }
-    // E/D/T bits are all clear on specialized pairs, so only a pending end or halt matters.
-    static PS2_FORCE_INLINE bool endPending(const VU1Interpreter &vu) { return vu.m_state.haltAfterDelaySlot | vu.m_state.ebit; }
-    static PS2_NOINLINE bool endSlow(VU1Interpreter &vu, bool branchPair)
-    {
-        return vu.applyEndBits(false, false, false, branchPair);
-    }
     static PS2_FORCE_INLINE void advance(VU1Interpreter &vu) { vu.advanceOneCycle(); }
+
+    // Straight runs of specialized pairs. runReady makes the checks execPair makes for every pair once for
+    // the whole run: its pairs are loaded in a row, the cycle budget covers it, and no branch, end or stop
+    // is pending. Inside the run only stalls can use more cycles, so those check the budget again.
+    static PS2_FORCE_INLINE bool runReady(const VU1Interpreter &vu, uint64_t budgetEnd, uint32_t pairs)
+    {
+        return vu.m_pairRun[vu.m_state.pc >> 3] >= pairs && budgetCovers(vu, budgetEnd, pairs) &&
+               !(vu.m_state.branchPending | vu.m_state.haltAfterDelaySlot | vu.m_state.ebit | vu.m_stopRequested);
+    }
+    static PS2_FORCE_INLINE bool budgetCovers(const VU1Interpreter &vu, uint64_t budgetEnd, uint32_t pairs)
+    {
+        return vu.m_cycle + pairs < budgetEnd;
+    }
+    static PS2_FORCE_INLINE uint32_t pairIndex(const VU1Interpreter &vu) { return vu.m_state.pc >> 3; }
+    // The pc is only kept up to date where something reads it: branches, stalls and the end of the run.
+    static PS2_FORCE_INLINE void setPc(VU1Interpreter &vu, uint32_t pair) { vu.m_state.pc = (pair * 8u) & (kCompiledCodeSize - 1u); }
+    static PS2_FORCE_INLINE void flagsLiveAt(VU1Interpreter &vu, uint32_t pair) { vu.m_flagsLive = vu.m_pairFlagsLive[pair] != 0u; }
+    static PS2_FORCE_INLINE void clearViBackup(VU1Interpreter &vu) { vu.m_viBranchBackupValid = false; }
+    static PS2_FORCE_INLINE bool fdivBusy(const VU1Interpreter &vu) { return vu.m_fdiv.valid; }
+    static PS2_FORCE_INLINE bool efuBusy(const VU1Interpreter &vu) { return vu.m_efuResourceReady > vu.m_cycle; }
+    static PS2_FORCE_INLINE bool efuPending(const VU1Interpreter &vu) { return vu.m_efuMask != 0u; }
+    static PS2_FORCE_INLINE bool xgkickBusy(const VU1Interpreter &vu) { return vu.m_xgkick.active; }
+    // Marks lanes of a VF register (bit n = lane n) pending until the write's latency has passed.
+    static PS2_FORCE_INLINE void vfWriteLanes(VU1Interpreter &vu, uint32_t reg, uint32_t lanes, uint32_t latency)
+    {
+        const uint64_t ready = vu.m_cycle + latency;
+        uint64_t *laneReady = vu.m_vfReady[reg].data();
+        for (uint32_t lane = 0; lane < 4u; ++lane)
+            if ((lanes & (1u << lane)) != 0u)
+                laneReady[lane] = ready;
+        uint64_t &regReady = vu.m_vfRegReady[reg];
+        regReady = std::max(regReady, ready);
+    }
+    static PS2_FORCE_INLINE __m128 loadVf(const VU1Interpreter &vu, uint32_t reg) { return _mm_loadu_ps(vu.m_state.vf[reg]); }
+    static PS2_FORCE_INLINE void storeVf(VU1Interpreter &vu, uint32_t reg, __m128 value) { _mm_storeu_ps(vu.m_state.vf[reg], value); }
+    // After a branch pair: the next pair is its delay slot (what advancePc leaves behind).
+    static PS2_FORCE_INLINE void enterDelaySlot(VU1Interpreter &vu) { vu.m_state.branchDelay = 0; }
+    // After the delay slot, with the pc already at the fallthrough pair.
+    static PS2_FORCE_INLINE void leaveDelaySlot(VU1Interpreter &vu)
+    {
+        if (vu.m_state.branchPending)
+        {
+            vu.m_state.pc = vu.m_state.branchTarget & vu.microAddressMask();
+            vu.m_state.branchPending = false;
+        }
+    }
 
     // Common lower ops, shared by execLower and generated code (where instr is a constant).
     static PS2_FORCE_INLINE uint32_t lsuAddress(const VU1Interpreter &vu, uint8_t base, int16_t imm, uint32_t dataSize)
@@ -791,6 +819,25 @@ struct VU1CompiledAccess
         if (const uint8_t it = VIT(instr); it != 0)
             vu.m_state.vi[it] = static_cast<int32_t>(vu.m_state.clip & 0x0FFFu);
     }
+    static PS2_FORCE_INLINE void fmand(VU1Interpreter &vu, uint32_t instr, uint8_t *, uint32_t)
+    {
+        if (const uint8_t it = VIT(instr); it != 0)
+            vu.m_state.vi[it] = (int32_t)(vu.m_state.mac & (uint32_t)(uint16_t)vu.m_state.vi[VIS(instr)]);
+    }
+    static PS2_FORCE_INLINE void iaddi(VU1Interpreter &vu, uint32_t instr, uint8_t *, uint32_t)
+    {
+        const int16_t imm5 = (int16_t)((int32_t)((instr >> 6) & 0x1F) << 27 >> 27);
+        if (const uint8_t it = VIT(instr); it != 0)
+            vu.m_state.vi[it] = (int16_t)(vu.m_state.vi[VIS(instr)] + imm5);
+    }
+    // MTIR encodes a two-bit fsf component selector in bits 22:21. It is not a four-bit destination mask.
+    static PS2_FORCE_INLINE void mtir(VU1Interpreter &vu, uint32_t instr, uint8_t *, uint32_t)
+    {
+        uint32_t fval;
+        std::memcpy(&fval, &vu.m_state.vf[FS(instr)][(instr >> 21) & 0x3u], 4);
+        if (const uint8_t it = VIT(instr); it != 0)
+            vu.m_state.vi[it] = (int32_t)(int16_t)(fval & 0xFFFF);
+    }
     static PS2_FORCE_INLINE void mfir(VU1Interpreter &vu, uint32_t instr, uint8_t *, uint32_t)
     {
         float result[4];
@@ -828,6 +875,7 @@ struct VU1CompiledAccess
         case 0x09: return "isubiu";
         case 0x12: return "fcand";
         case 0x13: return "fcor";
+        case 0x1A: return "fmand";
         case 0x1C: return "fcget";
         case 0x20: return "b";
         case 0x21: return "bal";
@@ -844,6 +892,7 @@ struct VU1CompiledAccess
             {
             case 0x30: return "iadd";
             case 0x31: return "isub";
+            case 0x32: return "iaddi";
             case 0x34: return "iand";
             case 0x35: return "ior";
             case 0x3C: case 0x3D: case 0x3E: case 0x3F:
@@ -851,6 +900,7 @@ struct VU1CompiledAccess
                 {
                 case 0x30: return "move";
                 case 0x31: return "mr32";
+                case 0x3C: return "mtir";
                 case 0x3D: return "mfir";
                 default: return nullptr;
                 }

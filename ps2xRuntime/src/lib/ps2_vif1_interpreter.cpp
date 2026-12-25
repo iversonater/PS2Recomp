@@ -287,6 +287,83 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
     }
 }
 
+namespace
+{
+    // UNPACK without mask or row add, for one source format: Components elements of ElementBytes each.
+    // One element fills all four lanes; two or three leave the other lanes of the quadword alone.
+    template <uint32_t Components, uint32_t ElementBytes, bool ZeroExtend>
+    void unpackVectors(uint8_t *vuData, const uint8_t *src, uint32_t vuAddr, uint32_t count, uint32_t cl, uint32_t wl)
+    {
+        constexpr uint32_t kVectorBytes = Components * ElementBytes;
+        const __m128i keep = _mm_set_epi32(Components >= 2u && Components < 4u ? -1 : 0, Components == 2u ? -1 : 0, 0, 0);
+        const uint32_t skip = cl - wl;
+        uint32_t cyclePos = 0u;
+        for (uint32_t index = 0; index < count; ++index, src += kVectorBytes)
+        {
+            alignas(16) uint8_t raw[16] = {};
+            std::memcpy(raw, src, kVectorBytes);
+            __m128i value = _mm_load_si128(reinterpret_cast<const __m128i *>(raw));
+            if constexpr (ElementBytes == 1u)
+            {
+                value = _mm_unpacklo_epi8(value, value);
+                value = _mm_unpacklo_epi16(value, value);
+                value = ZeroExtend ? _mm_srli_epi32(value, 24) : _mm_srai_epi32(value, 24);
+            }
+            else if constexpr (ElementBytes == 2u)
+            {
+                value = _mm_unpacklo_epi16(value, value);
+                value = ZeroExtend ? _mm_srli_epi32(value, 16) : _mm_srai_epi32(value, 16);
+            }
+            if constexpr (Components == 1u)
+                value = _mm_shuffle_epi32(value, 0);
+
+            __m128i *dst = reinterpret_cast<__m128i *>(vuData + (vuAddr & 0x3FFu) * 16u);
+            if constexpr (Components == 2u || Components == 3u)
+                value = _mm_or_si128(_mm_andnot_si128(keep, value), _mm_and_si128(keep, _mm_loadu_si128(dst)));
+            _mm_storeu_si128(dst, value);
+
+            ++vuAddr;
+            if (++cyclePos == wl)
+            {
+                cyclePos = 0u;
+                vuAddr += skip;
+            }
+        }
+    }
+
+    template <uint32_t Components, uint32_t ElementBytes>
+    void unpackVectors(uint8_t *vuData, const uint8_t *src, bool zeroExtend, uint32_t vuAddr, uint32_t count, uint32_t cl, uint32_t wl)
+    {
+        if (zeroExtend)
+            unpackVectors<Components, ElementBytes, true>(vuData, src, vuAddr, count, cl, wl);
+        else
+            unpackVectors<Components, ElementBytes, false>(vuData, src, vuAddr, count, cl, wl);
+    }
+
+    // format = VN << 2 | VL. Returns false, with nothing written, for V4-5 and the undefined formats.
+    bool unpackPlain(uint8_t *vuData, const uint8_t *src, uint32_t format, bool zeroExtend, uint32_t vuAddr,
+                     uint32_t count, uint32_t cl, uint32_t wl)
+    {
+        static_assert(PS2_VU1_DATA_SIZE == 0x4000u);
+        switch (format)
+        {
+        case 0x0: unpackVectors<1, 4>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0x1: unpackVectors<1, 2>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0x2: unpackVectors<1, 1>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0x4: unpackVectors<2, 4>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0x5: unpackVectors<2, 2>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0x6: unpackVectors<2, 1>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0x8: unpackVectors<3, 4>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0x9: unpackVectors<3, 2>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0xA: unpackVectors<3, 1>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0xC: unpackVectors<4, 4>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0xD: unpackVectors<4, 2>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        case 0xE: unpackVectors<4, 1>(vuData, src, zeroExtend, vuAddr, count, cl, wl); return true;
+        default: return false;
+        }
+    }
+}
+
 void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u || srcPhys >= PS2_RAM_SIZE)
@@ -575,6 +652,14 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
+                // Most transfers: no mask, no row add, every write cycle has source data.
+                const uint32_t unpackMode = vif1_regs.mode & 3u;
+                if (!maskEnable && (unpackMode == 0u || unpackMode == 3u) && cl >= wl &&
+                    unpackPlain(m_vu1Data, srcBase, opcode & 0xFu, zeroExtend, vuAddr, writeVectorCount, cl, wl))
+                {
+                    pos += totalBytes;
+                    continue;
+                }
                 uint32_t srcIndex = 0u;
                 for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
                 {

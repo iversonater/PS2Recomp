@@ -156,13 +156,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         return;
     }
     case 0x1A: // FMAND
-    {
-        uint8_t it = VIT(instr);
-        uint8_t is = VIS(instr);
-        if (it != 0)
-            m_state.vi[it] = (int32_t)(m_state.mac & (uint32_t)(uint16_t)m_state.vi[is]);
+        VU1CompiledAccess::fmand(*this, instr, vuData, dataSize);
         return;
-    }
     case 0x1B: // FMOR
     {
         uint8_t it = VIT(instr);
@@ -224,12 +219,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             VU1CompiledAccess::isub(*this, instr, vuData, dataSize);
             return;
         case 0x32: // IADDI
-        {
-            int16_t imm5 = (int16_t)((int32_t)((instr >> 6) & 0x1F) << 27 >> 27);
-            if (viT != 0)
-                m_state.vi[viT] = (int16_t)(m_state.vi[viS] + imm5);
+            VU1CompiledAccess::iaddi(*this, instr, vuData, dataSize);
             return;
-        }
         case 0x34: // IAND
             VU1CompiledAccess::iand(*this, instr, vuData, dataSize);
             return;
@@ -365,16 +356,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             case 0x3B: // WAITQ
                 return;
             case 0x3C: // MTIR (Move To Integer Register)
-            {
-                // MTIR encodes a two-bit fsf component selector in bits
-                // 22:21. It is not a four-bit destination mask.
-                const uint32_t comp = (instr >> 21) & 0x3u;
-                uint32_t fval;
-                std::memcpy(&fval, &m_state.vf[vfS][comp], 4);
-                if (viT != 0)
-                    m_state.vi[viT] = (int32_t)(int16_t)(fval & 0xFFFF);
+                VU1CompiledAccess::mtir(*this, instr, vuData, dataSize);
                 return;
-            }
             case 0x3D: // MFIR (Move From Integer Register)
                 VU1CompiledAccess::mfir(*this, instr, vuData, dataSize);
                 return;
